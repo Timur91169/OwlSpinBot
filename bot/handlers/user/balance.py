@@ -11,18 +11,20 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
 
 from bot.database.database import Database
-from bot.database.models import User
+from bot.database.models import PromoCode, User
 from bot.database.queries import (
+    available_promocodes,
+    claim_promocode,
     find_user,
     get_transactions,
     get_user,
-    redeem_promocode,
 )
+from bot.keyboards.common import balance_button_keyboard, promo_activate_keyboard
 from bot.services.economy import EconomyService, InsufficientFunds
 from bot.services.notify import notify_user
 from bot.services.settings import SettingsService
 from bot.utils.filters import TextIn
-from bot.utils.text import coins, escape, fmt_amount, tx_label
+from bot.utils.text import coins, escape, fmt_amount, plural, tx_label
 from bot.utils.time import format_dt, humanize_delta, now
 from bot.utils.validators import parse_positive_int
 
@@ -105,7 +107,7 @@ async def cmd_bonus(
     if message.chat.type != "private":
         await message.answer(await _bonus_private_hint(bot))
         return
-    await message.answer(await _claim_bonus(db, economy, user, settings_service))
+    await message.answer(await _claim_bonus(db, user, economy, settings_service))
 
 
 async def _bonus_private_hint(bot: Bot) -> str:
@@ -298,10 +300,15 @@ PROMO_HINT = (
 )
 
 PROMO_ERRORS = {
-    "not_found": "❌ Такого промокода нет. Проверьте написание.",
-    "inactive": "⛔️ Этот промокод больше не действует.",
-    "used": "❌ Вы уже активировали этот промокод.",
-    "exhausted": "⛔️ Промокод уже активировали максимальное число раз.",
+    "not_found": "❌ Этот промокод больше недоступен.",
+    "inactive": "❌ Этот промокод больше недоступен.",
+    "expired": "⌛ Срок действия промокода истёк.",
+    "used": (
+        "❌ Вы уже активировали этот промокод!\n\n"
+        "Этот промокод можно активировать только один раз на аккаунт."
+    ),
+    "exhausted": "❌ Лимит активаций исчерпан.",
+    "no_user": "❌ Сначала запустите бота: /start",
 }
 
 
@@ -310,13 +317,60 @@ def _normalize_promo(raw: str) -> str | None:
     return code if _PROMO_CODE_RE.fullmatch(code) else None
 
 
+def render_promo_card(promo: PromoCode) -> str:
+    """Карточка опубликованного промокода для игрока."""
+    lines = [
+        "🎁 <b>ДОСТУПЕН ПРОМОКОД!</b>",
+        "",
+        f"🏷 Промокод: <code>{escape(promo.code)}</code>",
+        f"💰 Награда: <b>{fmt_amount(promo.amount)}</b> "
+        f"{plural(promo.amount, 'монета', 'монеты', 'монет')}",
+        f"👥 Активировали: {promo.uses} "
+        f"{plural(promo.uses, 'пользователь', 'пользователя', 'пользователей')}",
+    ]
+    if promo.unlimited:
+        lines.append("🎯 Лимит: без ограничений")
+    else:
+        lines.append(
+            f"🎯 Лимит: {promo.max_uses} "
+            f"{plural(promo.max_uses, 'активация', 'активации', 'активаций')}"
+        )
+        left = promo.uses_left or 0
+        lines.append(
+            f"📊 Осталось: {left} "
+            f"{plural(left, 'активация', 'активации', 'активаций')}"
+        )
+    if promo.expires_at is not None:
+        lines.append(f"⏳ Действует до: {format_dt(promo.expires_at)}")
+    return "\n".join(lines)
+
+
+async def _send_promo_offer(message: Message, promos: list[PromoCode]) -> None:
+    """Карточка актуального промокода с кнопкой активации."""
+    if not promos:
+        await message.answer("😔 Сейчас нет доступных промокодов.")
+        return
+
+    main = promos[0]
+    others = [(promo.code, promo.amount) for promo in promos[1:]]
+    text = render_promo_card(main)
+    markup = promo_activate_keyboard(main.code, others)
+
+    if main.photo_file_id:
+        try:
+            await message.answer_photo(
+                main.photo_file_id, caption=text, reply_markup=markup
+            )
+            return
+        except TelegramAPIError:  # фото могло устареть — показываем текстом
+            pass
+    await message.answer(text, reply_markup=markup)
+
+
 async def _activate_promo(
-    message: Message,
-    db: Database,
-    economy: EconomyService,
-    user: User,
-    raw: str,
+    message: Message, db: Database, user_id: int, raw: str
 ) -> None:
+    """Ручная активация по коду (для старых сообщений и привычки)."""
     code = _normalize_promo(raw)
     if code is None:
         await message.answer(
@@ -324,46 +378,73 @@ async def _activate_promo(
         )
         return
 
-    status, promo = await redeem_promocode(db, code, user.id)
-    if status != "ok" or promo is None:
+    status, promo, balance = await claim_promocode(db, code, user_id)
+    if status != "ok" or promo is None or balance is None:
         await message.answer(PROMO_ERRORS.get(status, "❌ Не удалось активировать промокод."))
         return
 
-    balance = await economy.change_balance(
-        user.id,
-        promo.amount,
-        kind="promo",
-        description=f"Промокод {promo.code}",
-    )
     await message.answer(
-        "🎟 <b>Промокод активирован!</b>\n\n"
-        f"Код: <code>{promo.code}</code>\n"
-        f"Награда: <b>+{fmt_amount(promo.amount)}</b> 🪙\n"
-        f"💰 Ваш баланс: <b>{coins(balance)}</b>"
+        "✅ <b>ПРОМОКОД УСПЕШНО АКТИВИРОВАН!</b>\n\n"
+        f"🎉 Вы получили <b>{fmt_amount(promo.amount)}</b> "
+        f"{plural(promo.amount, 'монету', 'монеты', 'монет')}!\n\n"
+        "💰 Награда зачислена на ваш баланс.\n"
+        f"💰 Ваш баланс: <b>{coins(balance)}</b>",
+        reply_markup=balance_button_keyboard(),
     )
 
 
-@router.message(Command("promo"))
+@router.message(Command("prom", "promo"))
 async def cmd_promo(
-    message: Message,
-    command: CommandObject,
-    db: Database,
-    economy: EconomyService,
-    user: User,
+    message: Message, command: CommandObject, db: Database, user: User
 ) -> None:
     raw = (command.args or "").strip()
     if not raw:
-        await message.answer(PROMO_HINT)
+        await _send_promo_offer(message, await available_promocodes(db))
         return
-    await _activate_promo(message, db, economy, user, raw)
+    await _activate_promo(message, db, user.id, raw)
+
+
+@router.message(TextIn({"пром", "промо", "промокод", "промокоды"}))
+async def cmd_promo_offer(message: Message, db: Database) -> None:
+    await _send_promo_offer(message, await available_promocodes(db))
 
 
 @router.message(F.text.regexp(_PROMO_WORD_RE))
-async def cmd_promo_word(
-    message: Message, db: Database, economy: EconomyService, user: User
-) -> None:
+async def cmd_promo_word(message: Message, db: Database, user: User) -> None:
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) < 2:
         await message.answer(PROMO_HINT)
         return
-    await _activate_promo(message, db, economy, user, parts[1])
+    await _activate_promo(message, db, user.id, parts[1])
+
+
+@router.callback_query(F.data.startswith("promo:act:"))
+async def cb_promo_activate(callback: CallbackQuery, db: Database) -> None:
+    """Активация промокода кнопкой: ID берём только из callback query."""
+    code = (callback.data or "").split("promo:act:", 1)[1]
+    status, promo, balance = await claim_promocode(db, code, callback.from_user.id)
+    if status != "ok" or promo is None or balance is None:
+        await callback.answer(
+            PROMO_ERRORS.get(status, "❌ Не удалось активировать промокод."),
+            show_alert=True,
+        )
+        return
+
+    await callback.answer("🎉 Промокод активирован!")
+    if callback.message:
+        await callback.message.answer(
+            "✅ <b>ПРОМОКОД УСПЕШНО АКТИВИРОВАН!</b>\n\n"
+            f"🎉 Вы получили <b>{fmt_amount(promo.amount)}</b> "
+            f"{plural(promo.amount, 'монету', 'монеты', 'монет')}!\n\n"
+            "💰 Награда зачислена на ваш баланс.\n"
+            f"💰 Ваш баланс: <b>{coins(balance)}</b>",
+            reply_markup=balance_button_keyboard(),
+        )
+
+
+@router.callback_query(F.data == "user:balance")
+async def cb_balance(callback: CallbackQuery, db: Database, user: User) -> None:
+    fresh = await get_user(db, user.id) or user
+    if callback.message:
+        await callback.message.answer(f"💰 <b>Баланс:</b> {coins(fresh.balance)}")
+    await callback.answer()
