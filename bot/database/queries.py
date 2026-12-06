@@ -1,0 +1,287 @@
+"""Все SQL-запросы приложения собраны здесь.
+
+Функции принимают `Database` и возвращают модели из `models.py`.
+"""
+
+from __future__ import annotations
+
+from bot.database.database import Database
+from bot.database.models import AdminLog, Transaction, User
+from bot.utils.time import now, to_db
+
+
+# --------------------------------------------------------------------------- #
+# Пользователи
+# --------------------------------------------------------------------------- #
+async def get_user(db: Database, user_id: int) -> User | None:
+    row = await db.fetch_one("SELECT * FROM users WHERE id = ?", (user_id,))
+    return User.from_row(row) if row else None
+
+
+async def get_user_by_username(db: Database, username: str) -> User | None:
+    row = await db.fetch_one(
+        "SELECT * FROM users WHERE LOWER(username) = ?", (username.lstrip("@").lower(),)
+    )
+    return User.from_row(row) if row else None
+
+
+async def create_user(
+    db: Database,
+    user_id: int,
+    username: str | None,
+    first_name: str,
+    balance: int,
+) -> User:
+    timestamp = to_db(now())
+    await db.execute(
+        """
+        INSERT INTO users (id, username, first_name, balance, registered_at, last_seen_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+        """,
+        (user_id, username, first_name, balance, timestamp, timestamp),
+    )
+    if balance > 0:
+        await add_transaction(
+            db,
+            user_id=user_id,
+            amount=balance,
+            kind="start",
+            description="Стартовый баланс",
+        )
+    user = await get_user(db, user_id)
+    if user is None:  # pragma: no cover - защита от гонок
+        raise RuntimeError(f"Не удалось создать пользователя {user_id}")
+    return user
+
+
+async def get_or_create_user(
+    db: Database,
+    user_id: int,
+    username: str | None,
+    first_name: str,
+    default_balance: int,
+) -> tuple[User, bool]:
+    """Возвращает пользователя и признак `только что создан`."""
+    user = await get_user(db, user_id)
+    if user is None:
+        created = await create_user(db, user_id, username, first_name, default_balance)
+        return created, True
+    if user.username != username or user.first_name != first_name:
+        await db.execute(
+            "UPDATE users SET username = ?, first_name = ? WHERE id = ?",
+            (username, first_name, user_id),
+        )
+        user.username = username
+        user.first_name = first_name
+    return user, False
+
+
+async def touch_last_seen(db: Database, user_id: int) -> None:
+    await db.execute(
+        "UPDATE users SET last_seen_at = ? WHERE id = ?", (to_db(now()), user_id)
+    )
+
+
+async def increment_game_stats(
+    db: Database, user_id: int, *, won: bool, draw: bool = False
+) -> None:
+    if draw:
+        await db.execute("UPDATE users SET games = games + 1 WHERE id = ?", (user_id,))
+        return
+    if won:
+        await db.execute(
+            "UPDATE users SET games = games + 1, wins = wins + 1 WHERE id = ?",
+            (user_id,),
+        )
+    else:
+        await db.execute(
+            "UPDATE users SET games = games + 1, losses = losses + 1 WHERE id = ?",
+            (user_id,),
+        )
+
+
+async def set_ban(
+    db: Database,
+    user_id: int,
+    *,
+    banned: bool,
+    admin_id: int,
+    reason: str | None = None,
+) -> None:
+    await db.execute(
+        "UPDATE users SET is_banned = ?, ban_reason = ? WHERE id = ?",
+        (int(banned), reason if banned else None, user_id),
+    )
+    if banned:
+        await db.execute(
+            "INSERT INTO bans (user_id, admin_id, reason, created_at, active) VALUES (?, ?, ?, ?, 1)",
+            (user_id, admin_id, reason, to_db(now())),
+        )
+    else:
+        await db.execute(
+            "UPDATE bans SET active = 0 WHERE user_id = ? AND active = 1", (user_id,)
+        )
+
+
+async def total_users(db: Database) -> int:
+    row = await db.fetch_one("SELECT COUNT(*) AS c FROM users")
+    return int(row["c"]) if row else 0
+
+
+async def count_users_created_since(db: Database, since_iso: str) -> int:
+    row = await db.fetch_one(
+        "SELECT COUNT(*) AS c FROM users WHERE registered_at >= ?", (since_iso,)
+    )
+    return int(row["c"]) if row else 0
+
+
+async def active_users_since(db: Database, since_iso: str) -> int:
+    row = await db.fetch_one(
+        "SELECT COUNT(*) AS c FROM users WHERE last_seen_at >= ?", (since_iso,)
+    )
+    return int(row["c"]) if row else 0
+
+
+async def total_balance(db: Database) -> int:
+    row = await db.fetch_one("SELECT COALESCE(SUM(balance), 0) AS s FROM users")
+    return int(row["s"]) if row else 0
+
+
+async def total_games_played(db: Database) -> int:
+    row = await db.fetch_one("SELECT COALESCE(SUM(games), 0) AS s FROM users")
+    return int(row["s"]) if row else 0
+
+
+async def banned_users_count(db: Database) -> int:
+    row = await db.fetch_one("SELECT COUNT(*) AS c FROM users WHERE is_banned = 1")
+    return int(row["c"]) if row else 0
+
+
+async def top_users_by_balance(db: Database, limit: int = 10) -> list[User]:
+    rows = await db.fetch_all(
+        "SELECT * FROM users WHERE is_banned = 0 ORDER BY balance DESC, id ASC LIMIT ?",
+        (limit,),
+    )
+    return [User.from_row(row) for row in rows]
+
+
+async def top_users_by_wins(db: Database, limit: int = 10) -> list[User]:
+    rows = await db.fetch_all(
+        """
+        SELECT * FROM users
+        WHERE is_banned = 0 AND wins > 0
+        ORDER BY wins DESC, losses ASC, balance DESC
+        LIMIT ?
+        """,
+        (limit,),
+    )
+    return [User.from_row(row) for row in rows]
+
+
+async def latest_users(db: Database, limit: int = 10) -> list[User]:
+    rows = await db.fetch_all(
+        "SELECT * FROM users ORDER BY registered_at DESC, id DESC LIMIT ?", (limit,)
+    )
+    return [User.from_row(row) for row in rows]
+
+
+async def all_user_ids(db: Database) -> list[int]:
+    rows = await db.fetch_all("SELECT id FROM users WHERE is_banned = 0")
+    return [int(row["id"]) for row in rows]
+
+
+# --------------------------------------------------------------------------- #
+# Транзакции
+# --------------------------------------------------------------------------- #
+async def add_transaction(
+    db: Database,
+    *,
+    user_id: int,
+    amount: int,
+    kind: str,
+    description: str = "",
+    counterparty_id: int | None = None,
+) -> None:
+    await db.execute(
+        """
+        INSERT INTO transactions (user_id, counterparty_id, amount, kind, description, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (user_id, counterparty_id, amount, kind, description, to_db(now())),
+    )
+
+
+async def get_transactions(
+    db: Database, user_id: int, limit: int = 10
+) -> list[Transaction]:
+    rows = await db.fetch_all(
+        "SELECT * FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+        (user_id, limit),
+    )
+    return [Transaction.from_row(row) for row in rows]
+
+
+async def total_transactions(db: Database) -> int:
+    row = await db.fetch_one("SELECT COUNT(*) AS c FROM transactions")
+    return int(row["c"]) if row else 0
+
+
+# --------------------------------------------------------------------------- #
+# Настройки
+# --------------------------------------------------------------------------- #
+async def get_all_settings(db: Database) -> dict[str, str]:
+    rows = await db.fetch_all("SELECT key, value FROM settings")
+    return {row["key"]: row["value"] for row in rows}
+
+
+async def set_setting(db: Database, key: str, value: str) -> None:
+    await db.execute(
+        """
+        INSERT INTO settings (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (key, value),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Последние ставки рулетки (для «повторить» после перезапуска бота)
+# --------------------------------------------------------------------------- #
+async def save_roulette_bets(db: Database, chat_id: int, payload: str) -> None:
+    await db.execute(
+        """
+        INSERT INTO roulette_last_bets (chat_id, payload, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(chat_id) DO UPDATE SET
+            payload = excluded.payload,
+            updated_at = excluded.updated_at
+        """,
+        (chat_id, payload, to_db(now())),
+    )
+
+
+async def get_roulette_bets(db: Database, chat_id: int) -> str | None:
+    row = await db.fetch_one(
+        "SELECT payload FROM roulette_last_bets WHERE chat_id = ?", (chat_id,)
+    )
+    return str(row["payload"]) if row else None
+
+
+# --------------------------------------------------------------------------- #
+# Админ-логи
+# --------------------------------------------------------------------------- #
+async def add_admin_log(
+    db: Database, admin_id: int, action: str, details: str = ""
+) -> None:
+    await db.execute(
+        "INSERT INTO admin_logs (admin_id, action, details, created_at) VALUES (?, ?, ?, ?)",
+        (admin_id, action, details, to_db(now())),
+    )
+
+
+async def get_admin_logs(db: Database, limit: int = 15) -> list[AdminLog]:
+    rows = await db.fetch_all(
+        "SELECT * FROM admin_logs ORDER BY id DESC LIMIT ?", (limit,)
+    )
+    return [AdminLog.from_row(row) for row in rows]
