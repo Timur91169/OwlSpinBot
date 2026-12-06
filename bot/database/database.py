@@ -82,13 +82,15 @@ CREATE TABLE IF NOT EXISTS roulette_last_bets (
 );
 
 CREATE TABLE IF NOT EXISTS promocodes (
-    code       TEXT    PRIMARY KEY,
-    amount     INTEGER NOT NULL,
-    max_uses   INTEGER NOT NULL DEFAULT 0,
-    uses       INTEGER NOT NULL DEFAULT 0,
-    active     INTEGER NOT NULL DEFAULT 1,
-    created_by INTEGER,
-    created_at TEXT    NOT NULL
+    code          TEXT    PRIMARY KEY,
+    amount        INTEGER NOT NULL,
+    max_uses      INTEGER NOT NULL DEFAULT 0,
+    uses          INTEGER NOT NULL DEFAULT 0,
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_by    INTEGER,
+    created_at    TEXT    NOT NULL,
+    expires_at    TEXT,
+    photo_file_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS promocode_uses (
@@ -130,7 +132,21 @@ class Database:
         await connection.execute("PRAGMA busy_timeout=5000")
         self._connection = connection
         await connection.executescript(SCHEMA)
+        await self._migrate(connection)
         await connection.commit()
+
+    @staticmethod
+    async def _migrate(connection: aiosqlite.Connection) -> None:
+        """Досоздаёт колонки, которых нет в базе со старой схемой."""
+        cursor = await connection.execute("PRAGMA table_info(promocodes)")
+        columns = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        if "expires_at" not in columns:
+            await connection.execute("ALTER TABLE promocodes ADD COLUMN expires_at TEXT")
+        if "photo_file_id" not in columns:
+            await connection.execute(
+                "ALTER TABLE promocodes ADD COLUMN photo_file_id TEXT"
+            )
 
     async def close(self) -> None:
         if self._connection is not None:

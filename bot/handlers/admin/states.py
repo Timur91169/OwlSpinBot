@@ -14,8 +14,9 @@ class AdminFlow(StatesGroup):
 
 
 class PromoFlow(StatesGroup):
-    """Создание промокода: код → награда → лимит активаций."""
+    """Создание промокода: код → награда → лимит → фото (необязательно)."""
 
     code = State()
     amount = State()
     uses = State()
+    photo = State()

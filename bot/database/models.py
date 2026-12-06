@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Mapping
 
 from bot.utils.text import escape
-from bot.utils.time import parse_dt
+from bot.utils.time import now, parse_dt
 
 
 @dataclass(slots=True)
@@ -89,6 +89,8 @@ class PromoCode:
     uses: int
     active: bool
     created_at: datetime
+    expires_at: datetime | None = None
+    photo_file_id: str | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "PromoCode":
@@ -99,6 +101,8 @@ class PromoCode:
             uses=int(row["uses"]),
             active=bool(row["active"]),
             created_at=parse_dt(row["created_at"]) or datetime.min,
+            expires_at=parse_dt(row["expires_at"]),
+            photo_file_id=row["photo_file_id"],
         )
 
     @property
@@ -108,6 +112,10 @@ class PromoCode:
     @property
     def uses_left(self) -> int | None:
         return None if self.unlimited else max(0, self.max_uses - self.uses)
+
+    @property
+    def expired(self) -> bool:
+        return self.expires_at is not None and self.expires_at <= now()
 
 
 @dataclass(slots=True)
