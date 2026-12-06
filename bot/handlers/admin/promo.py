@@ -14,7 +14,7 @@ from bot.database.database import Database
 from bot.database.models import PromoCode
 from bot.database.queries import (
     create_promocode,
-    deactivate_promocode,
+    delete_promocode,
     list_promocodes,
     set_promocode_expiry,
     set_promocode_photo,
@@ -67,7 +67,7 @@ def render_promo_panel(promos: list[PromoCode]) -> str:
         "Фото: <code>/promophoto КОД</code> ответом на картинку.",
         "Срок: <code>/promoexpire КОД 7</code> (дней) или дата.",
         "Снять срок: <code>/promoexpire КОД off</code>.",
-        "Выключить: <code>/delpromo КОД</code>",
+        "Удалить: <code>/delpromo КОД</code>",
         "Игрок пишет «пром» — видит карточку и кнопку активации.",
     ]
     if promos:
@@ -429,11 +429,11 @@ async def cmd_delpromo(
     if code is None:
         await message.answer("Формат: <code>/delpromo КОД</code>")
         return
-    if not await deactivate_promocode(db, code):
+    if not await delete_promocode(db, code):
         await message.answer(f"❌ Промокод <code>{escape(code)}</code> не найден.")
         return
-    await log_admin(db, message.from_user.id, "Выключил промокод", code)
+    await log_admin(db, message.from_user.id, "Удалил промокод", code)
     await message.answer(
-        f"⛔️ Промокод <code>{escape(code)}</code> больше не действует.\n"
+        f"🗑 Промокод <code>{escape(code)}</code> полностью удалён.\n"
         "Уже активированные награды остаются у игроков."
     )
