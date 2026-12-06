@@ -9,7 +9,7 @@ from aiogram.types import Message
 from bot.database.models import User
 from bot.keyboards.common import profile_keyboard
 from bot.services.settings import SettingsService
-from bot.utils.text import coins
+from bot.utils.text import coins, escape
 
 router = Router(name="user:start")
 
@@ -25,7 +25,9 @@ WELCOME_NEW = """🎰 <b>Добро пожаловать в игру!</b>
 
 <b>Экономика</b>
 🎁 <b>бонус</b> — ежедневная награда
-💸 <code>/transfer @игрок 100</code> — перевод монет
+💸 <b>/transfer</b> — перевод по ID, нику или имени
+🫙 ответьте на сообщение игрока <b>+100</b> — чаевые
+🎟 <b>/promo КОД</b> — активировать промокод
 👤 <b>профиль</b> · 🏆 <b>топ</b> · 📜 <b>история</b>
 
 Все игры полностью бесплатны — только внутриигровые монеты.
@@ -48,7 +50,10 @@ GROUP_WELCOME = """🎰 <b>Игровой бот на связи!</b>
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message, user: User, is_new_user: bool) -> None:
+async def cmd_start(
+    message: Message, user: User, is_new_user: bool, settings_service: SettingsService
+) -> None:
+    chat = settings_service.official_chat
     if message.chat.type != "private":
         await message.reply(GROUP_WELCOME)
         return
@@ -56,7 +61,7 @@ async def cmd_start(message: Message, user: User, is_new_user: bool) -> None:
     if is_new_user:
         await message.answer(
             WELCOME_NEW.format(balance=coins(user.balance), user_id=user.id),
-            reply_markup=profile_keyboard(),
+            reply_markup=profile_keyboard(chat),
         )
         return
 
@@ -64,24 +69,33 @@ async def cmd_start(message: Message, user: User, is_new_user: bool) -> None:
         WELCOME_BACK.format(
             balance=coins(user.balance), games=user.games, wins=user.wins
         ),
-        reply_markup=profile_keyboard(),
+        reply_markup=profile_keyboard(chat),
     )
 
 
 @router.message(Command("help"))
 async def cmd_help(message: Message, settings_service: SettingsService) -> None:
-    await message.answer(
+    chat = settings_service.official_chat
+    text = (
         "📖 <b>Команды</b>\n\n"
         "<b>Профиль</b>\n"
         "/start — регистрация\n"
-        "/profile — профиль\n"
-        "/balance — баланс (или просто «б»)\n"
+        "/profile — профиль (бонус, топ, история)\n"
+        "/balance — только баланс (или просто «б»)\n"
         "/bonus — ежедневный бонус\n"
         "/history — история транзакций\n"
-        "/top — топ игроков\n"
-        "/transfer &lt;ID|@ник&gt; &lt;сумма&gt; — перевод\n\n"
+        "/top — топ игроков\n\n"
+        "<b>Монеты</b>\n"
+        "/transfer &lt;ID|@ник|имя&gt; &lt;сумма&gt; — перевод\n"
+        "/transfer &lt;сумма&gt; ответом на сообщение — перевод игроку\n"
+        "Ответ <b>+</b> или <b>+100</b> на сообщение игрока — чаевые "
+        f"({settings_service.tip_amount} 🪙 по умолчанию)\n"
+        "/promo &lt;код&gt; — активировать промокод\n\n"
         "<b>Игры</b>\n"
         "рулетка · ставки · удвоить · отмена · повторить · го · ва-банк\n"
         "дуэль &lt;ставка&gt; · кн &lt;ставка&gt;\n\n"
         f"Мин. ставка: {settings_service.min_bet} 🪙, максимум не ограничен"
     )
+    if chat:
+        text += f"\n\n💬 <b>Наш чат:</b> {escape(chat)}"
+    await message.answer(text)

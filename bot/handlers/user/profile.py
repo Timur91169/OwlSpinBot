@@ -15,6 +15,7 @@ from bot.database.queries import (
 )
 from bot.database.queries import get_user
 from bot.keyboards.common import profile_keyboard, top_keyboard
+from bot.services.settings import SettingsService
 from bot.utils.filters import TextIn
 from bot.utils.text import coins, escape, fmt_amount, plural, tx_label
 from bot.utils.time import format_date, format_dt
@@ -24,15 +25,19 @@ router = Router(name="user:profile")
 _MEDALS = ("🥇", "🥈", "🥉")
 
 
-def render_profile(user: User) -> str:
-    return (
-        "👤 <b>Профиль</b>\n\n"
-        f"🆔 ID: <code>{user.id}</code>\n"
-        f"💰 Баланс: <b>{coins(user.balance)}</b>\n"
-        f"🎮 Игр: {user.games} · 🏆 Побед: {user.wins} · 💀 Поражений: {user.losses}\n"
-        f"📈 Винрейт: {user.winrate:.0f}%\n"
-        f"📅 В игре с {format_date(user.registered_at)}"
-    )
+def render_profile(user: User, official_chat: str | None = None) -> str:
+    lines = [
+        "👤 <b>Профиль</b>",
+        "",
+        f"🆔 ID: <code>{user.id}</code>",
+        f"💰 Баланс: <b>{coins(user.balance)}</b>",
+        f"🎮 Игр: {user.games} · 🏆 Побед: {user.wins} · 💀 Поражений: {user.losses}",
+        f"📈 Винрейт: {user.winrate:.0f}%",
+        f"📅 В игре с {format_date(user.registered_at)}",
+    ]
+    if official_chat:
+        lines.append(f"💬 Официальный чат: {escape(official_chat)}")
+    return "\n".join(lines)
 
 
 def render_top(users: list[User], mode: str) -> str:
@@ -54,8 +59,13 @@ def render_top(users: list[User], mode: str) -> str:
 
 @router.message(Command("profile"))
 @router.message(TextIn({"профиль", "я", "проф"}))
-async def cmd_profile(message: Message, user: User) -> None:
-    await message.answer(render_profile(user), reply_markup=profile_keyboard())
+async def cmd_profile(
+    message: Message, user: User, settings_service: SettingsService
+) -> None:
+    chat = settings_service.official_chat
+    await message.answer(
+        render_profile(user, chat), reply_markup=profile_keyboard(chat)
+    )
 
 
 @router.message(Command("top"))
@@ -80,11 +90,14 @@ async def cb_top(callback: CallbackQuery, db: Database) -> None:
 
 
 @router.callback_query(F.data == "user:menu")
-async def cb_menu(callback: CallbackQuery, user: User) -> None:
+async def cb_menu(
+    callback: CallbackQuery, user: User, settings_service: SettingsService
+) -> None:
     """Кнопка «Назад» из «топа» — возвращает карточку профиля с меню."""
+    chat = settings_service.official_chat
     if callback.message:
         await callback.message.edit_text(
-            render_profile(user), reply_markup=profile_keyboard()
+            render_profile(user, chat), reply_markup=profile_keyboard(chat)
         )
     await callback.answer()
 
