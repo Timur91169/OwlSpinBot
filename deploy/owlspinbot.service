@@ -1,0 +1,18 @@
+[Unit]
+Description=OwlSpinBot Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=owlspinbot
+WorkingDirectory=/opt/owlspinbot
+ExecStart=/opt/owlspinbot/.venv/bin/python -m bot.main
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

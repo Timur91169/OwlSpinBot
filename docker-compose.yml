@@ -1,0 +1,22 @@
+services:
+  bot:
+    build: .
+    image: owlspinbot:latest
+    container_name: owlspinbot
+    restart: always
+    env_file:
+      - .env
+    environment:
+      DB_PATH: /app/data/bot.db
+    volumes:
+      - botdata:/app/data
+    init: true
+    stop_grace_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  botdata:
