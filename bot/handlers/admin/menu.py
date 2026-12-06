@@ -1,0 +1,81 @@
+"""Главное меню админ-панели."""
+
+from __future__ import annotations
+
+from aiogram import F
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+from bot.database.database import Database
+from bot.database.queries import total_balance, total_users
+from bot.handlers.admin.common import admin_router
+from bot.keyboards.admin import admin_menu_keyboard
+from bot.utils.text import fmt_amount
+
+router = admin_router("admin:menu")
+
+ADMIN_HELP = """🛠 <b>Админ-панель</b>
+
+<b>Команды</b>
+/admin — панель с кнопками
+/give &lt;ID|@ник&gt; &lt;сумма&gt; — начислить
+/take &lt;ID|@ник&gt; &lt;сумма&gt; — списать
+/setbal &lt;ID|@ник&gt; &lt;сумма&gt; — установить баланс
+/zero &lt;ID|@ник&gt; — обнулить баланс
+/wall &lt;ID|@ник&gt; — баланс и история
+/userinfo &lt;ID|@ник&gt; — карточка игрока
+/ban &lt;ID|@ник&gt; [причина] — забанить
+/unban &lt;ID|@ник&gt; — разбанить
+/recent — последние регистрации
+/stats — статистика бота
+/broadcast &lt;текст&gt; — рассылка
+/setbonus &lt;сумма&gt; — размер бонуса
+/setwelcome &lt;сумма&gt; — бонус новичка (один раз при первом запуске)
+/toggle &lt;roulette|duel|ttt&gt; — вкл/выкл игру
+/adminlogs — журнал действий
+"""
+
+
+async def _menu_text(db: Database) -> str:
+    users = await total_users(db)
+    money = await total_balance(db)
+    return (
+        "🛠 <b>Админ-панель</b>\n\n"
+        f"👥 Игроков: <b>{users}</b>\n"
+        f"💰 Монет в экономике: <b>{fmt_amount(money)}</b> 🪙\n\n"
+        "Выберите раздел:"
+    )
+
+
+@router.message(Command("admin"))
+async def cmd_admin(message: Message, db: Database, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(await _menu_text(db), reply_markup=admin_menu_keyboard())
+
+
+@router.message(Command("adminhelp"))
+async def cmd_admin_help(message: Message) -> None:
+    await message.answer(ADMIN_HELP)
+
+
+@router.callback_query(F.data == "adm:menu")
+async def cb_admin_menu(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    text = await _menu_text(db)
+    if callback.message:
+        await callback.message.edit_text(text, reply_markup=admin_menu_keyboard())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:close")
+async def cb_close(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception:
+            await callback.message.edit_text("Панель закрыта.")
+    await callback.answer()
