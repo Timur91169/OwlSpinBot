@@ -1,0 +1,760 @@
+"""Рулетка: открытие раунда, ставки, вращение и выплаты."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import random
+import time
+from aiogram import Router
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+)
+from aiogram.filters import BaseFilter, Command
+from aiogram.types import Message
+
+from bot.database.database import Database
+from bot.database.models import User
+from bot.database.queries import (
+    get_roulette_bets,
+    increment_game_stats,
+    save_roulette_bets,
+)
+from bot.services.economy import EconomyService, InsufficientFunds
+from bot.services.roulette import (
+    COLOR_EMOJI,
+    COLOR_LABEL,
+    SLOT_COUNT,
+    Bet,
+    BetSpec,
+    RouletteManager,
+    RouletteRound,
+    bets_from_json,
+    bets_to_json,
+    parse_bet,
+    roulette_color,
+)
+from bot.services.settings import KEY_ROULETTE, SettingsService
+from bot.utils.filters import TextIn
+from bot.utils.text import coins, fmt_amount, mention
+
+logger = logging.getLogger(__name__)
+
+router = Router(name="user:roulette")
+
+START_WORDS = {"рулетка", "руля", "колесо", "/roulette"}
+SPIN_WORDS = {"го", "крутить", "вертеть", "go", "/go", "/spin"}
+BETS_WORDS = {"ставки", "банк", "/bets"}
+CANCEL_WORDS = {"отмена", "отменить", "/cancelbet", "отмена ставки"}
+DOUBLE_WORDS = {"удвоить", "х2", "x2", "/double"}
+REPEAT_WORDS = {"повторить", "повтор", "/repeat"}
+
+SPIN_DELAY = 1.7
+
+# Авто-открытие нового раунда после сыгранного: только в группах, не в личке.
+AUTO_OPEN_CHAT_TYPES = {"group", "supergroup"}
+RESULT_DEDUP_TTL = 600.0
+
+# Кадры анимации колеса: за сколько слотов сдвигается лента за кадр.
+# Чем ближе к остановке, тем медленнее идёт прокрутка.
+WHEEL_FRAME_STEPS = (2, 3, 4, 5, 6, 7, 8, 9)
+WHEEL_CELL = 4
+
+# (чат, id раунда) → время отправки результата. Нужен, потому что правка
+# сообщения может примениться в Telegram, а ответ потеряться в сети: без
+# такого флага бот отправил бы тот же результат вторым сообщением.
+_SENT_RESULTS: dict[tuple[int, str], float] = {}
+
+HELP_LINES = (
+    "🎡 <b>Рулетка</b>\n"
+    "Колесо с числами от 0 до 12. Ставки пишутся сообщением в чат, пока\n"
+    "раунд открыт; выигрыш начисляется сразу после остановки колеса.\n\n"
+    "<b>1. Как сыграть</b>\n"
+    "1) <b>рулетка</b> — открыть раунд\n"
+    "2) ставка, например <code>100 к</code>\n"
+    "3) <b>го</b> — запустить колесо\n\n"
+    "<b>2. Ставки и выплаты</b>\n"
+    "• <code>100 к</code> или <code>100 на красное</code> — красное, ×2\n"
+    "• <code>100 ч</code> или <code>100 на чёрное</code> — чёрное, ×2\n"
+    "• <code>100з</code> или <code>100 0</code> — зеро, ×13\n"
+    "• <code>100 7</code> или <code>100 на 7</code> — одно число, ×12\n"
+    "• <code>100 3-8</code> — диапазон, выплата 13 ÷ число чисел внутри\n"
+    "• <code>ва-банк к</code> — вся сумма на исход (без исхода — красное)\n\n"
+    "<b>3. Диапазоны — просто</b>\n"
+    "Диапазон — это коридор, но его края не играют.\n"
+    "• <code>3-8</code> — выигрывают 4, 5, 6, 7 (тройка и восьмёрка — мимо)\n"
+    "• <code>1-12</code> — выигрывают 2, 3, …, 11 — всего 10 чисел\n"
+    "• чем уже коридор, тем больше выплата: <code>4-6</code> — только 5, ×13\n"
+    "• внутри должен быть хотя бы одно число, поэтому <code>1-2</code>\n"
+    "  не принимается (а <code>5-5</code> — это просто число 5)\n\n"
+    "<b>4. Управление раундом</b>\n"
+    "• <b>ставки</b> — список всех ставок раунда\n"
+    "• <b>удвоить</b> — удвоить свои ставки\n"
+    "• <b>отмена</b> — забрать ставки (только до запуска колеса)\n"
+    "• <b>повторить</b> — повторить ставки прошлого раунда\n"
+    "• <b>го</b> / <b>крутить</b> — запустить колесо\n\n"
+    "Свой баланс и историю смотрите в <b>профиле</b>."
+)
+
+
+async def _refund(
+    economy: EconomyService, user_id: int, amount: int, reason: str
+) -> int | None:
+    """Возвращает ставку. None — вернуть не удалось (пишем в лог)."""
+    try:
+        return await economy.change_balance(
+            user_id, amount, kind="refund", description=reason
+        )
+    except Exception:
+        logger.exception("Не удалось вернуть ставку %s игроку %s", amount, user_id)
+        return None
+
+
+async def _refund_round(
+    economy: EconomyService, round_: RouletteRound, reason: str
+) -> None:
+    for bets in round_.bets.values():
+        for bet in bets:
+            await _refund(economy, bet.user_id, bet.amount, reason)
+
+
+async def _refund_unsettled(
+    economy: EconomyService,
+    round_: RouletteRound,
+    settled: set[int],
+    reason: str,
+) -> int:
+    """Возвращает ставки тем, кому ещё не выплатили. Возвращает сумму возврата."""
+    refunded = 0
+    for user_id, bets in round_.bets.items():
+        if user_id in settled:
+            continue
+        amount = sum(bet.amount for bet in bets)
+        if amount <= 0:
+            continue
+        if await _refund(economy, user_id, amount, reason) is not None:
+            refunded += amount
+    return refunded
+
+
+class BetIntent(BaseFilter):
+    """Сообщение похоже на ставку и в чате открыт раунд."""
+
+    async def __call__(
+        self, message: Message, roulette: RouletteManager
+    ) -> bool | dict[str, BetSpec]:
+        if message.chat.type == "channel" or not message.text:
+            return False
+        if roulette.get(message.chat.id) is None:
+            return False
+        spec = parse_bet(message.text, 1)
+        if spec is None:
+            return False
+        return {"bet_spec": spec}
+
+
+def _render_user_bets(round_: RouletteRound) -> str:
+    if not round_.bets:
+        return "Пока никто не поставил. Сделайте первую ставку!"
+    lines = ["🎟 <b>Текущие ставки</b>", ""]
+    for user_id, bets in round_.bets.items():
+        for bet in bets:
+            lines.append(
+                f"{mention(bet.user_id, bet.name)} — "
+                f"<b>{fmt_amount(bet.amount)}</b> на {bet.label}"
+            )
+    lines.append("")
+    lines.append(
+        f"💰 Банк раунда: <b>{coins(round_.total_pot)}</b> · "
+        f"ставок: {round_.bets_count}"
+    )
+    return "\n".join(lines)
+
+
+def _wheel_strip(center: int, highlight: int | None = None) -> str:
+    """Лента колеса: пять чисел вокруг указателя и сам указатель.
+
+    Строки выровнены моноширинным шрифтом, поэтому указатель стоит ровно
+    под центральным числом.
+    """
+    cells = []
+    for shift in range(-2, 3):
+        number = (center + shift) % SLOT_COUNT
+        text = f"[{number}]" if number == highlight else str(number)
+        cells.append(f"{text:^{WHEEL_CELL}}")
+    pointer_col = 2 * (WHEEL_CELL + 1) + (WHEEL_CELL - 1) // 2
+    return " ".join(cells) + "\n" + " " * pointer_col + "▲"
+
+
+def _wheel_preview(result: int) -> str:
+    return _wheel_strip(result, highlight=result)
+
+
+def _wheel_frame(center: int) -> str:
+    return (
+        "🎡 <b>Колесо крутится…</b>\n\n"
+        f"<code>{_wheel_strip(center)}</code>"
+    )
+
+
+async def _animate_wheel(spinner: Message, result: int) -> None:
+    """Прокручивает ленту колеса и останавливает её на выпавшем числе.
+
+    Анимация — это правки одного сообщения, поэтому в чате не появляется
+    лишних сообщений. Любая ошибка правки не мешает показать результат:
+    выплаты и финальный текст идут отдельно.
+    """
+    total_steps = sum(WHEEL_FRAME_STEPS)
+    offset = (result - total_steps) % SLOT_COUNT
+    weights = [1 + index * 0.3 for index in range(len(WHEEL_FRAME_STEPS))]
+    total_weight = sum(weights)
+
+    for step, weight in zip(WHEEL_FRAME_STEPS, weights):
+        offset = (offset + step) % SLOT_COUNT
+        with contextlib.suppress(TelegramAPIError):
+            await spinner.edit_text(_wheel_frame(offset))
+        await asyncio.sleep(SPIN_DELAY * weight / total_weight)
+
+
+def render_result(
+    *,
+    result: int,
+    round_: RouletteRound,
+    outcomes: list[tuple[int, str, int, int]],
+    total_paid: int,
+) -> str:
+    """outcomes: (user_id, name, payout, staked)."""
+    color = roulette_color(result)
+    color_label = COLOR_LABEL[color]
+    lines = [
+        "🎡 <b>Колесо остановилось!</b>",
+        "",
+        f"{COLOR_EMOJI[color]} Выпало: <b>{result}</b> — {color_label}",
+        f"<code>{_wheel_preview(result)}</code>",
+        "",
+    ]
+
+    winners = [item for item in outcomes if item[2] > 0]
+    if winners:
+        lines.append("💰 <b>Выигрыши</b>")
+        winners.sort(key=lambda item: item[2], reverse=True)
+        for user_id, name, payout, staked in winners[:20]:
+            net = payout - staked
+            lines.append(
+                f"• {mention(user_id, name)} — "
+                f"<b>+{fmt_amount(payout)}</b> ({'+' if net >= 0 else ''}{fmt_amount(net)})"
+            )
+        if len(winners) > 20:
+            lines.append(f"…и ещё {len(winners) - 20}")
+    else:
+        lines.append("😔 Победителей нет.")
+
+    losers = len([item for item in outcomes if item[2] == 0])
+    lines.extend(
+        [
+            "",
+            f"🎟 Ставок: {round_.bets_count} · 💰 Банк: {fmt_amount(round_.total_pot)} · "
+            f"💸 Выплачено: {fmt_amount(total_paid)}",
+        ]
+    )
+    if losers:
+        lines.append(f"😔 Без выигрыша: {losers}")
+    lines.extend(["", "Напишите <b>рулетка</b>, чтобы сыграть снова."])
+    return "\n".join(lines)
+
+
+@router.message(Command("roulette"))
+@router.message(TextIn(START_WORDS))
+async def open_round(
+    message: Message,
+    user: User,
+    roulette: RouletteManager,
+    settings_service: SettingsService,
+) -> None:
+    if not settings_service.game_enabled(KEY_ROULETTE):
+        await message.reply("⛔️ Рулетка временно отключена администратором.")
+        return
+
+    existing = roulette.get(message.chat.id)
+    if existing is not None:
+        if existing.spinning:
+            await message.reply("🎡 Колесо уже крутится — дождитесь результата.")
+            return
+        await message.reply(
+            "✅ <b>Рулетка уже запущена.</b> Новый раунд не создаётся.\n\n"
+            f"🎟 Ставок: {existing.bets_count} · "
+            f"💰 Банк: {fmt_amount(existing.total_pot)} 🪙\n"
+            f"Ваш баланс: <b>{coins(user.balance)}</b>\n\n"
+            "Делайте ставки или запускайте колесо: <b>го</b>"
+        )
+        return
+
+    roulette.start(message.chat.id)
+    await message.reply(
+        "🎡 <b>Раунд открыт!</b>\n\n"
+        f"{HELP_LINES}\n\n"
+        f"Минимальная ставка: {fmt_amount(settings_service.min_bet)} 🪙\n"
+        f"Максимальной ставки нет — ограничивает только ваш баланс.\n"
+        f"Ваш баланс: <b>{coins(user.balance)}</b>"
+    )
+
+
+@router.message(BetIntent())
+async def place_bet(
+    message: Message,
+    user: User,
+    bet_spec: BetSpec,
+    roulette: RouletteManager,
+    economy: EconomyService,
+    settings_service: SettingsService,
+) -> None:
+    round_ = roulette.get(message.chat.id)
+    if round_ is None or round_.spinning:
+        return
+
+    if not settings_service.game_enabled(KEY_ROULETTE):
+        await message.reply("⛔️ Рулетка отключена.")
+        return
+
+    amount = user.balance if bet_spec.all_in else bet_spec.amount
+    if bet_spec.all_in and amount <= 0:
+        await message.reply("❌ Ва-банк невозможен: на балансе нет монет.")
+        return
+
+    if amount < settings_service.min_bet:
+        await message.reply(
+            f"❌ Минимальная ставка — {fmt_amount(settings_service.min_bet)} 🪙."
+        )
+        return
+
+    if user.balance < amount:
+        await message.reply(
+            f"❌ Недостаточно монет. Баланс: <b>{coins(user.balance)}</b>"
+        )
+        return
+
+    spec = BetSpec(
+        amount=amount,
+        kind=bet_spec.kind,
+        number=bet_spec.number,
+        low=bet_spec.low,
+        high=bet_spec.high,
+    )
+    try:
+        new_balance = await economy.change_balance(
+            user.id,
+            -amount,
+            kind="bet",
+            description=f"Рулетка: {amount} на {spec.label}",
+        )
+    except InsufficientFunds:
+        await message.reply("❌ Недостаточно монет.")
+        return
+
+    # Между проверкой и списанием раунд мог закрыться (janitor, вращение)
+    # или игру могли отключить в админке — тогда ставка не должна сгорать.
+    if roulette.get(message.chat.id) is not round_ or round_.spinning:
+        await _refund(economy, user.id, amount, "Рулетка: ставка возвращена (раунд закрыт)")
+        await message.reply("↩️ Раунд уже закрыт — ставка возвращена.")
+        return
+    if not settings_service.game_enabled(KEY_ROULETTE):
+        await _refund(economy, user.id, amount, "Рулетка: ставка возвращена (игра отключена)")
+        await message.reply("⛔️ Рулетка отключена — ставка возвращена.")
+        return
+
+    bet = Bet.from_spec(user.id, user.first_name or str(user.id), spec)
+    round_.add(bet)
+
+    user_total = sum(item.amount for item in round_.user_bets(user.id))
+    prefix = "🔥 <b>Ва-банк!</b> " if bet_spec.all_in else ""
+    await message.reply(
+        f"{prefix}✅ <b>Ставка принята:</b> {fmt_amount(bet.amount)} на {bet.label}\n"
+        f"🎟 Ваши ставки в раунде: {fmt_amount(user_total)} · "
+        f"баланс: <b>{coins(new_balance)}</b>\n"
+        "Запустить колесо: <b>го</b>"
+    )
+
+
+@router.message(TextIn(BETS_WORDS))
+async def show_bets(message: Message, roulette: RouletteManager) -> None:
+    round_ = roulette.get(message.chat.id)
+    if round_ is None:
+        return
+    await message.reply(_render_user_bets(round_))
+
+
+@router.message(TextIn(CANCEL_WORDS))
+async def cancel_bets(
+    message: Message, user: User, roulette: RouletteManager, economy: EconomyService
+) -> None:
+    round_ = roulette.get(message.chat.id)
+    if round_ is None:
+        return
+    if round_.spinning:
+        await message.reply("🎡 Колесо уже крутится — отменить ставки нельзя.")
+        return
+    bets = round_.remove_user(user.id)
+    if not bets:
+        await message.reply("У вас нет ставок в этом раунде.")
+        return
+
+    refund = sum(bet.amount for bet in bets)
+    try:
+        balance = await economy.change_balance(
+            user.id, refund, kind="refund", description="Рулетка: отмена ставок"
+        )
+    except Exception:
+        logger.exception("Не удалось вернуть ставки %s", user.id)
+        balance = user.balance
+
+    await message.reply(
+        f"↩️ Ставки отменены. Возвращено <b>{fmt_amount(refund)}</b> 🪙\n"
+        f"💰 Баланс: <b>{coins(balance)}</b>"
+    )
+
+
+@router.message(TextIn(DOUBLE_WORDS))
+async def double_bets(
+    message: Message,
+    user: User,
+    roulette: RouletteManager,
+    economy: EconomyService,
+    settings_service: SettingsService,
+) -> None:
+    round_ = roulette.get(message.chat.id)
+    if round_ is None or round_.spinning:
+        return
+    if not settings_service.game_enabled(KEY_ROULETTE):
+        await message.reply("⛔️ Рулетка отключена.")
+        return
+
+    bets = round_.user_bets(user.id)
+    if not bets:
+        await message.reply("Сначала сделайте ставку.")
+        return
+
+    total = sum(bet.amount for bet in bets)
+    if user.balance < total:
+        await message.reply(
+            f"❌ Для удвоения нужно {fmt_amount(total)} 🪙, "
+            f"а на балансе {fmt_amount(user.balance)}."
+        )
+        return
+
+    try:
+        balance = await economy.change_balance(
+            user.id, -total, kind="bet", description="Рулетка: удвоение ставок"
+        )
+    except InsufficientFunds:
+        await message.reply("❌ Недостаточно монет.")
+        return
+
+    if roulette.get(message.chat.id) is not round_ or round_.spinning:
+        await _refund(economy, user.id, total, "Рулетка: удвоение возвращено (раунд закрыт)")
+        await message.reply("↩️ Раунд уже закрыт — монеты возвращены.")
+        return
+
+    round_.bets[user.id] = bets + [
+        Bet.from_spec(bet.user_id, bet.name, bet.spec) for bet in bets
+    ]
+    await message.reply(
+        f"✖️2 Ставки удвоены на <b>{fmt_amount(total)}</b> 🪙\n"
+        f"💰 Баланс: <b>{coins(balance)}</b>"
+    )
+
+
+@router.message(TextIn(REPEAT_WORDS))
+async def repeat_bets(
+    message: Message,
+    user: User,
+    roulette: RouletteManager,
+    economy: EconomyService,
+    settings_service: SettingsService,
+    db: Database,
+) -> None:
+    if not settings_service.game_enabled(KEY_ROULETTE):
+        await message.reply("⛔️ Рулетка отключена.")
+        return
+
+    round_ = roulette.get(message.chat.id)
+    if round_ is not None and round_.spinning:
+        await message.reply("🎡 Колесо уже крутится — дождитесь результата.")
+        return
+
+    previous = roulette.last_bets(message.chat.id, user.id)
+    if not previous:
+        previous = await _load_last_bets(db, roulette, message.chat.id, user.id)
+    if not previous:
+        await message.reply("Нет ставок из прошлого раунда для повтора.")
+        return
+
+    # Раунд сам не открывается: если его нет, «повторить» создаёт раунд
+    # и сразу ставит в него прошлые ставки игрока.
+    opened = round_ is None
+    if round_ is None:
+        round_ = roulette.start(message.chat.id)
+
+    total = sum(bet.amount for bet in previous)
+    if user.balance < total:
+        await message.reply(
+            f"❌ Нужно {fmt_amount(total)} 🪙, на балансе {fmt_amount(user.balance)}."
+        )
+        return
+
+    try:
+        balance = await economy.change_balance(
+            user.id, -total, kind="bet", description="Рулетка: повтор ставок"
+        )
+    except InsufficientFunds:
+        await message.reply("❌ Недостаточно монет.")
+        return
+
+    if roulette.get(message.chat.id) is not round_ or round_.spinning:
+        await _refund(economy, user.id, total, "Рулетка: повтор возвращён (раунд закрыт)")
+        await message.reply("↩️ Раунд уже закрыт — монеты возвращены.")
+        return
+
+    for bet in previous:
+        round_.add(Bet.from_spec(user.id, user.first_name or str(user.id), bet.spec))
+
+    lines = [f"🔁 Повторено ставок на <b>{fmt_amount(total)}</b> 🪙"]
+    if opened:
+        lines.append("🎡 Раунд открыт — запускайте колесо командой <b>го</b>.")
+    lines.append(f"💰 Баланс: <b>{coins(balance)}</b>")
+    await message.reply("\n".join(lines))
+
+
+async def _remember_round_bets(
+    db: Database, chat_id: int, round_: RouletteRound
+) -> None:
+    """Сохраняет ставки раунда в БД — «повторить» работает и после перезапуска."""
+    try:
+        await save_roulette_bets(db, chat_id, bets_to_json(round_.bets))
+    except Exception:
+        logger.exception("Не удалось сохранить ставки раунда в чате %s", chat_id)
+
+
+async def _load_last_bets(
+    db: Database, roulette: RouletteManager, chat_id: int, user_id: int
+) -> list[Bet]:
+    """Достаёт прошлые ставки из БД, если в памяти их нет (бот перезапускался)."""
+    try:
+        payload = await get_roulette_bets(db, chat_id)
+        if not payload:
+            return []
+        roulette.remember(chat_id, bets_from_json(payload))
+    except Exception:
+        logger.exception("Не удалось прочитать прошлые ставки чата %s", chat_id)
+        return []
+    return roulette.last_bets(chat_id, user_id)
+
+
+async def _auto_open_round(
+    message: Message,
+    roulette: RouletteManager,
+    settings_service: SettingsService,
+) -> None:
+    """Открывает новый раунд после сыгранного — только в группах.
+
+    В личке с ботом раунд открывается только по команде «рулетка».
+    """
+    if message.chat.type not in AUTO_OPEN_CHAT_TYPES:
+        return
+    chat_id = message.chat.id
+    if not settings_service.game_enabled(KEY_ROULETTE):
+        return
+    if roulette.get(chat_id) is not None:
+        return
+    roulette.start(chat_id)
+    with contextlib.suppress(TelegramAPIError):
+        await message.answer(
+            "🎡 <b>Новый раунд открыт автоматически!</b>\n\n"
+            f"Минимальная ставка: {fmt_amount(settings_service.min_bet)} 🪙, "
+            "максимума нет.\n"
+            "Делайте ставки и пишите <b>го</b>.\n"
+            "Свои прошлые ставки можно повторить словом <b>повторить</b>."
+        )
+
+
+def _mark_result_sent(chat_id: int, round_: RouletteRound) -> None:
+    """Фиксирует, что результат раунда уже показан в чате."""
+    round_.result_sent = True
+    timestamp = time.monotonic()
+    _SENT_RESULTS[(chat_id, round_.round_id)] = timestamp
+    for key, sent_at in list(_SENT_RESULTS.items()):
+        if timestamp - sent_at > RESULT_DEDUP_TTL:
+            _SENT_RESULTS.pop(key, None)
+
+
+async def _deliver_result(
+    *,
+    spinner: Message,
+    message: Message,
+    text: str,
+    chat_id: int,
+    round_: RouletteRound,
+) -> None:
+    """Показывает результат раунда ровно один раз.
+
+    Правка сообщения идемпотентна: ответ Telegram «message is not modified»
+    означает, что результат уже на экране. Новое сообщение отправляется
+    только если правка точно не удалась, и флаг отправки не даёт продублировать
+    результат (например, при повторном «го» по тому же раунду).
+    """
+    key = (chat_id, round_.round_id)
+    if round_.result_sent or key in _SENT_RESULTS:
+        logger.info(
+            "Результат раунда %s в чате %s уже отправлен — дубль пропущен",
+            round_.round_id,
+            chat_id,
+        )
+        return
+
+    for attempt in (0, 1):
+        try:
+            await spinner.edit_text(text)
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                _mark_result_sent(chat_id, round_)
+                return
+            break
+        except TelegramAPIError:
+            # Сеть/таймаут: правка могла уже примениться, поэтому повторяем её,
+            # а не шлём сразу новое сообщение.
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+                continue
+            break
+        else:
+            _mark_result_sent(chat_id, round_)
+            return
+
+    try:
+        await message.reply(text)
+    except TelegramAPIError:
+        logger.exception("Не удалось отправить результат рулетки в чат %s", chat_id)
+        return
+    _mark_result_sent(chat_id, round_)
+
+
+@router.message(Command("go", "spin"))
+@router.message(TextIn(SPIN_WORDS))
+async def spin(
+    message: Message,
+    roulette: RouletteManager,
+    economy: EconomyService,
+    db: Database,
+    settings_service: SettingsService,
+) -> None:
+    chat_id = message.chat.id
+    if roulette.get(chat_id) is None:
+        return
+
+    lock = roulette.spin_lock(chat_id)
+    if lock.locked():
+        return
+
+    async with lock:
+        round_ = roulette.get(chat_id)
+        if round_ is None or round_.spinning:
+            return
+        if not round_.bets:
+            await message.reply("В раунде пока нет ставок. Сделайте ставку и запускайте снова.")
+            return
+
+        # Игру могли выключить в админке уже после ставок: не крутим колесо,
+        # а возвращаем все ставки, чтобы монеты не сгорали.
+        if not settings_service.game_enabled(KEY_ROULETTE):
+            roulette.finish(chat_id)
+            await _refund_round(economy, round_, "Рулетка: игра отключена, ставка возвращена")
+            await message.reply(
+                "⛔️ Рулетка отключена администратором — все ставки возвращены."
+            )
+            return
+
+        round_.spinning = True
+        round_.spin_started_at = time.monotonic()
+        spinner = await message.reply("🎡 <b>Колесо крутится…</b>")
+
+        settled: set[int] = set()
+        text = ""
+        try:
+            result = random.randint(0, SLOT_COUNT - 1)
+            await _animate_wheel(spinner, result)
+
+            outcomes: list[tuple[int, str, int, int]] = []
+            total_paid = 0
+
+            for user_id, bets in round_.bets.items():
+                payout = sum(bet.payout(result) for bet in bets)
+                staked = sum(bet.amount for bet in bets)
+                outcomes.append((user_id, bets[0].name, payout, staked))
+
+                if payout:
+                    try:
+                        await economy.change_balance(
+                            user_id,
+                            payout,
+                            kind="game_win",
+                            description=f"Рулетка: выигрыш на {result}",
+                        )
+                    except Exception:
+                        # Выплата не прошла — ставка вернётся выше по стеку.
+                        logger.exception(
+                            "Ошибка выплаты в рулетке игроку %s", user_id
+                        )
+                        continue
+                    total_paid += payout
+
+                settled.add(user_id)
+
+                try:
+                    await increment_game_stats(
+                        db, user_id, won=payout > staked, draw=payout == staked
+                    )
+                except Exception:
+                    logger.exception("Не удалось обновить статистику %s", user_id)
+
+            text = render_result(
+                result=result, round_=round_, outcomes=outcomes, total_paid=total_paid
+            )
+            round_.settled = True
+        except asyncio.CancelledError:
+            # Бота останавливают посреди вращения (SIGTERM, перезапуск, деплой):
+            # невыплаченные ставки не должны сгорать.
+            if roulette.get(chat_id) is round_:
+                refunded = await _refund_unsettled(
+                    economy,
+                    round_,
+                    settled,
+                    "Рулетка: бот остановлен, ставка возвращена",
+                )
+                logger.info(
+                    "Вращение прервано в чате %s, возвращено %s", chat_id, refunded
+                )
+            raise
+        except Exception:
+            logger.exception("Ошибка вращения рулетки в чате %s", chat_id)
+            if roulette.get(chat_id) is round_:
+                await _refund_unsettled(
+                    economy, round_, settled, "Рулетка: ошибка игры, ставка возвращена"
+                )
+            with contextlib.suppress(TelegramAPIError):
+                await spinner.edit_text(
+                    "⚠️ Не удалось доиграть раунд — ставки возвращены."
+                )
+            return
+        finally:
+            roulette.finish(chat_id)
+
+        await _remember_round_bets(db, chat_id, round_)
+        await _deliver_result(
+            spinner=spinner,
+            message=message,
+            text=text,
+            chat_id=chat_id,
+            round_=round_,
+        )
+        await _auto_open_round(message, roulette, settings_service)
