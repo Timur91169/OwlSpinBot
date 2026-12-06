@@ -488,7 +488,7 @@ async def add_admin_log(
 ) -> None:
     await db.execute(
         "INSERT INTO admin_logs (admin_id, action, details, created_at) VALUES (?, ?, ?, ?)",
-        (admin_id, details, to_db(now())),
+        (admin_id, action, details, to_db(now())),
     )
 
 
