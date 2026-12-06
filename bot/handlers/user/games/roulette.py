@@ -35,6 +35,7 @@ from bot.services.roulette import (
     bets_to_json,
     parse_bet,
     roulette_color,
+    spin_wheel,
 )
 from bot.services.settings import KEY_ROULETTE, SettingsService
 from bot.utils.filters import TextIn
@@ -681,7 +682,7 @@ async def spin(
         settled: set[int] = set()
         text = ""
         try:
-            result = random.randint(0, SLOT_COUNT - 1)
+            result = spin_wheel()
             await _animate_wheel(spinner, result)
 
             outcomes: list[tuple[int, str, int, int]] = []
