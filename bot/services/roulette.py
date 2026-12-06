@@ -10,6 +10,7 @@ import asyncio
 import json
 import random
 import re
+import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -371,4 +372,12 @@ class RouletteManager:
 
 
 def spin_wheel() -> int:
-    return random.randint(0, 12)
+    """Равновероятный бросок по 13 слотам (0–12).
+
+    Рулетка содержит 6 красных, 6 чёрных и 1 зелёный (зеро) сектор.
+    Равномерный выбор из всех слотов гарантирует, что красный и чёрный
+    выпадают с одинаковой вероятностью (по 6/13), без перевеса одной стороны.
+    Используется криптографически стойкий генератор, чтобы исключить
+    предсказуемость и смещение.
+    """
+    return secrets.randbelow(SLOT_COUNT)
