@@ -104,7 +104,14 @@ class EconomyService:
         )
 
     async def transfer(
-        self, sender_id: int, recipient_id: int, amount: int
+        self,
+        sender_id: int,
+        recipient_id: int,
+        amount: int,
+        *,
+        kind_out: str = "transfer_out",
+        kind_in: str = "transfer_in",
+        reason: str = "Перевод",
     ) -> tuple[int, int]:
         """Перевод между игроками. Возвращает (баланс отправителя, баланс получателя)."""
         if amount <= 0:
@@ -149,16 +156,16 @@ class EconomyService:
                         sender_id,
                         recipient_id,
                         -amount,
-                        "transfer_out",
-                        f"Перевод игроку {recipient_id}",
+                        kind_out,
+                        f"{reason} игроку {recipient_id}",
                         timestamp,
                     ),
                     (
                         recipient_id,
                         sender_id,
                         amount,
-                        "transfer_in",
-                        f"Перевод от игрока {sender_id}",
+                        kind_in,
+                        f"{reason} от игрока {sender_id}",
                         timestamp,
                     ),
                 ],

@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     welcome_bonus: int = Field(default=1_000_000, alias="WELCOME_BONUS")
     daily_bonus: int = Field(default=500, alias="DAILY_BONUS")
     min_bet: int = Field(default=10, alias="MIN_BET")
+    # Сколько монет уходит, если ответить на сообщение игрока просто «+».
+    tip_amount: int = Field(default=100, alias="TIP_AMOUNT")
 
     # Как часто бот пишет в лог и в файл data/heartbeat, что он жив.
     # По этому файлу scripts/keep_alive.sh ловит не только падение, но и зависание.

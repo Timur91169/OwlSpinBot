@@ -9,6 +9,8 @@ from bot.database.queries import get_all_settings, set_setting
 KEY_DAILY_BONUS = "daily_bonus"
 KEY_WELCOME_BONUS = "welcome_bonus"
 KEY_MIN_BET = "min_bet"
+KEY_TIP = "tip_amount"
+KEY_OFFICIAL_CHAT = "official_chat"
 KEY_ROULETTE = "roulette_enabled"
 KEY_DUEL = "duel_enabled"
 KEY_TICTACTOE = "tictactoe_enabled"
@@ -29,6 +31,8 @@ class SettingsService:
             KEY_DAILY_BONUS: str(self._config.daily_bonus),
             KEY_WELCOME_BONUS: str(self._config.welcome_bonus),
             KEY_MIN_BET: str(self._config.min_bet),
+            KEY_TIP: str(self._config.tip_amount),
+            KEY_OFFICIAL_CHAT: "",
             KEY_ROULETTE: "1",
             KEY_DUEL: "1",
             KEY_TICTACTOE: "1",
@@ -40,6 +44,9 @@ class SettingsService:
 
     def get_int(self, key: str) -> int:
         return int(self._cache.get(key, "0"))
+
+    def get_str(self, key: str) -> str:
+        return self._cache.get(key, "")
 
     def get_bool(self, key: str) -> bool:
         return self._cache.get(key, "0") == "1"
@@ -61,6 +68,16 @@ class SettingsService:
     @property
     def min_bet(self) -> int:
         return self.get_int(KEY_MIN_BET)
+
+    @property
+    def tip_amount(self) -> int:
+        """Сколько монет уходит при ответе на сообщение игрока «+»."""
+        return self.get_int(KEY_TIP)
+
+    @property
+    def official_chat(self) -> str | None:
+        """Ссылка на официальный чат бота (если админ её задал)."""
+        return self.get_str(KEY_OFFICIAL_CHAT) or None
 
     def game_enabled(self, key: str) -> bool:
         return self.get_bool(key)
