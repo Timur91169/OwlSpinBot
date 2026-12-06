@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from bot.database.database import Database
-from bot.database.models import AdminLog, Transaction, User
+from bot.database.models import AdminLog, PromoCode, Transaction, User
 from bot.utils.time import now, to_db
 
 
@@ -23,6 +25,37 @@ async def get_user_by_username(db: Database, username: str) -> User | None:
         "SELECT * FROM users WHERE LOWER(username) = ?", (username.lstrip("@").lower(),)
     )
     return User.from_row(row) if row else None
+
+
+async def find_user(db: Database, raw: str) -> User | None:
+    """Ищет игрока по ID, @username или имени из профиля.
+
+    Имя ищется только при однозначном совпадении: двух игроков с одинаковым
+    именем нельзя различить, поэтому возвращаем `None`.
+    """
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if value.lstrip("-").isdigit():
+        return await get_user(db, int(value))
+
+    username = value.lstrip("@")
+    found = await get_user_by_username(db, username)
+    if found is not None:
+        return found
+
+    # SQLite умеет LOWER() только для латиницы, поэтому кириллические имена
+    # сравниваем в Python.
+    rows = await db.fetch_all("SELECT id, first_name FROM users")
+    wanted = username.lower()
+    matches = [
+        int(row["id"])
+        for row in rows
+        if (row["first_name"] or "").strip().lower() == wanted
+    ]
+    if len(matches) != 1:
+        return None
+    return await get_user(db, matches[0])
 
 
 async def create_user(
@@ -266,6 +299,100 @@ async def get_roulette_bets(db: Database, chat_id: int) -> str | None:
         "SELECT payload FROM roulette_last_bets WHERE chat_id = ?", (chat_id,)
     )
     return str(row["payload"]) if row else None
+
+
+# --------------------------------------------------------------------------- #
+# Промокоды
+# --------------------------------------------------------------------------- #
+async def create_promocode(
+    db: Database,
+    *,
+    code: str,
+    amount: int,
+    max_uses: int,
+    created_by: int | None = None,
+) -> bool:
+    """Создаёт промокод. `False` — такой код уже существует."""
+    try:
+        await db.execute(
+            """
+            INSERT INTO promocodes (code, amount, max_uses, uses, active, created_by, created_at)
+            VALUES (?, ?, ?, 0, 1, ?, ?)
+            """,
+            (code, amount, max_uses, created_by, to_db(now())),
+        )
+    except sqlite3.IntegrityError:
+        return False
+    return True
+
+
+async def get_promocode(db: Database, code: str) -> PromoCode | None:
+    row = await db.fetch_one("SELECT * FROM promocodes WHERE code = ?", (code,))
+    return PromoCode.from_row(row) if row else None
+
+
+async def list_promocodes(db: Database, limit: int = 10) -> list[PromoCode]:
+    rows = await db.fetch_all(
+        "SELECT * FROM promocodes ORDER BY created_at DESC, code ASC LIMIT ?", (limit,)
+    )
+    return [PromoCode.from_row(row) for row in rows]
+
+
+async def deactivate_promocode(db: Database, code: str) -> bool:
+    """Выключает промокод. `False` — кода нет."""
+    row = await db.fetch_one("SELECT 1 AS ok FROM promocodes WHERE code = ?", (code,))
+    if row is None:
+        return False
+    await db.execute("UPDATE promocodes SET active = 0 WHERE code = ?", (code,))
+    return True
+
+
+async def redeem_promocode(
+    db: Database, code: str, user_id: int
+) -> tuple[str, PromoCode | None]:
+    """Атомарно резервирует активацию промокода игроком.
+
+    Возвращает статус: `ok`, `not_found`, `inactive`, `used`, `exhausted`.
+    Монеты начисляет вызывающий код — только после статуса `ok`.
+    """
+    timestamp = to_db(now())
+    async with db.transaction() as connection:
+        cursor = await connection.execute(
+            "SELECT * FROM promocodes WHERE code = ?", (code,)
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return "not_found", None
+
+        promo = PromoCode.from_row(row)
+        if not promo.active:
+            return "inactive", promo
+
+        used_cursor = await connection.execute(
+            "SELECT 1 FROM promocode_uses WHERE code = ? AND user_id = ?",
+            (code, user_id),
+        )
+        already_used = await used_cursor.fetchone()
+        await used_cursor.close()
+        if already_used is not None:
+            return "used", promo
+
+        if not promo.unlimited and promo.uses >= promo.max_uses:
+            return "exhausted", promo
+
+        try:
+            await connection.execute(
+                "INSERT INTO promocode_uses (code, user_id, used_at) VALUES (?, ?, ?)",
+                (code, user_id, timestamp),
+            )
+        except sqlite3.IntegrityError:
+            return "used", promo
+
+        await connection.execute(
+            "UPDATE promocodes SET uses = uses + 1 WHERE code = ?", (code,)
+        )
+        return "ok", promo
 
 
 # --------------------------------------------------------------------------- #
