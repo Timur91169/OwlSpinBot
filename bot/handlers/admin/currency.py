@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from aiogram import F
+from aiogram import Bot, F
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
@@ -19,6 +19,7 @@ from bot.handlers.admin.common import (
 from bot.handlers.admin.flows import begin_amount_flow, begin_user_flow
 from bot.keyboards.admin import currency_menu_keyboard
 from bot.services.economy import EconomyService, InsufficientFunds
+from bot.services.notify import notify_user
 from bot.utils.text import coins, escape, fmt_amount, tx_label
 from bot.utils.time import format_dt
 from bot.utils.validators import parse_positive_int
@@ -109,7 +110,11 @@ async def _expect_target(
 
 @router.message(Command("give"))
 async def cmd_give(
-    message: Message, command: CommandObject, db: Database, economy: EconomyService
+    message: Message,
+    command: CommandObject,
+    db: Database,
+    economy: EconomyService,
+    bot: Bot,
 ) -> None:
     args = (command.args or "").split(maxsplit=1)
     if len(args) < 2:
@@ -130,6 +135,13 @@ async def cmd_give(
         description=f"Начисление админом {message.from_user.id}",
     )
     await log_admin(db, message.from_user.id, "Начислил монеты", f"{user.id}: +{amount}")
+    await notify_user(
+        bot,
+        user.id,
+        "🎁 <b>Начисление монет</b>\n\n"
+        f"Администратор начислил вам <b>{fmt_amount(amount)}</b> 🪙\n"
+        f"💰 Ваш баланс: <b>{coins(balance)}</b>",
+    )
     await message.answer(
         f"✅ Начислено <b>{fmt_amount(amount)}</b> 🪙 игроку "
         f"{escape(user.display_name)}\n💰 Баланс: <b>{coins(balance)}</b>"
