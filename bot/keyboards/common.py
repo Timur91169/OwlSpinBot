@@ -5,6 +5,8 @@ from __future__ import annotations
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from bot.utils.text import fmt_amount
+
 
 def profile_keyboard(official_chat: str | None = None) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
@@ -15,6 +17,29 @@ def profile_keyboard(official_chat: str | None = None) -> InlineKeyboardMarkup:
     if official_chat:
         builder.row(InlineKeyboardButton(text="💬 Наш чат", url=official_chat))
     return builder.as_markup()
+
+
+def promo_activate_keyboard(
+    code: str, others: list[tuple[str, int]] | None = None
+) -> InlineKeyboardMarkup:
+    """Кнопка активации промокода; `others` — остальные доступные коды."""
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🎁 АКТИВИРОВАТЬ ПРОМОКОД", callback_data=f"promo:act:{code}")
+    for extra_code, amount in others or []:
+        builder.button(
+            text=f"🎁 {extra_code} — {fmt_amount(amount)} 🪙",
+            callback_data=f"promo:act:{extra_code}",
+        )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def balance_button_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💰 МОЙ БАЛАНС", callback_data="user:balance")]
+        ]
+    )
 
 
 def top_keyboard(mode: str = "balance") -> InlineKeyboardMarkup:
