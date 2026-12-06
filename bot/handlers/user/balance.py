@@ -107,7 +107,7 @@ async def cmd_bonus(
     if message.chat.type != "private":
         await message.answer(await _bonus_private_hint(bot))
         return
-    await message.answer(await _claim_bonus(db, user, economy, settings_service))
+    await message.answer(await _claim_bonus(db, economy, user, settings_service))
 
 
 async def _bonus_private_hint(bot: Bot) -> str:
