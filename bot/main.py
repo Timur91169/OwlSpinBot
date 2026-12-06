@@ -50,6 +50,7 @@ COMMANDS = (
     BotCommand(command="top", description="Топ игроков"),
     BotCommand(command="history", description="История транзакций"),
     BotCommand(command="transfer", description="Перевод монет"),
+    BotCommand(command="promo", description="Активировать промокод"),
     BotCommand(command="help", description="Справка"),
 )
 
