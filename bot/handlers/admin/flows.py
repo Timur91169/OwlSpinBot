@@ -26,9 +26,11 @@ from bot.handlers.admin.common import (
 from bot.handlers.admin.states import AdminFlow
 from bot.keyboards.admin import back_to_menu_keyboard, confirm_keyboard, flow_cancel_keyboard
 from bot.services.economy import EconomyService, InsufficientFunds
+from bot.services.notify import notify_user
 from bot.services.settings import (
     KEY_DAILY_BONUS,
     KEY_MIN_BET,
+    KEY_TIP,
     KEY_WELCOME_BONUS,
     SettingsService,
 )
@@ -38,7 +40,7 @@ from bot.utils.validators import parse_positive_int
 
 router = admin_router("admin:flows")
 
-AMOUNT_ACTIONS = {"credit", "debit", "set", "bonus", "welcome", "min_bet"}
+AMOUNT_ACTIONS = {"credit", "debit", "set", "bonus", "welcome", "min_bet", "tip"}
 NO_CONFIRM_ACTIONS = {"info", "history"}
 
 ACTION_TITLES = {
@@ -51,6 +53,7 @@ ACTION_TITLES = {
     "bonus": "изменить ежедневный бонус",
     "welcome": "изменить бонус новичка",
     "min_bet": "изменить минимальную ставку",
+    "tip": "изменить чаевые за ответ «+»",
     "broadcast": "отправить рассылку",
 }
 
@@ -87,6 +90,7 @@ async def begin_amount_flow(
         "bonus": "Новый размер ежедневного бонуса:",
         "welcome": "Новый бонус новичка (один раз при первом запуске):",
         "min_bet": "Новая минимальная ставка:",
+        "tip": "Сколько монет отправлять, когда отвечают «+» на сообщение игрока?",
     }
     if callback.message:
         await callback.message.answer(
@@ -314,6 +318,11 @@ async def execute_action(
             "Выдаётся один раз — при первом запуске бота игроком."
         )
 
+    if action == "tip" and amount is not None:
+        await settings_service.set(KEY_TIP, amount)
+        await log_admin(db, admin_id, "Изменил чаевые «+»", f"{amount}")
+        return f"✅ Ответ «+» теперь отправляет <b>{fmt_amount(amount)}</b> 🪙"
+
     if action == "min_bet" and amount is not None:
         await settings_service.set(KEY_MIN_BET, amount)
         await log_admin(db, admin_id, "Изменил минимальную ставку", f"{amount}")
@@ -334,6 +343,13 @@ async def execute_action(
             description=f"Начисление админом {admin_id}",
         )
         await log_admin(db, admin_id, "Начислил монеты", f"{user.id}: +{amount}")
+        await notify_user(
+            bot,
+            user.id,
+            "🎁 <b>Начисление монет</b>\n\n"
+            f"Администратор начислил вам <b>{fmt_amount(amount)}</b> 🪙\n"
+            f"💰 Ваш баланс: <b>{coins(balance)}</b>",
+        )
         return (
             f"✅ Начислено <b>{fmt_amount(amount)}</b> 🪙 игроку "
             f"{escape(user.display_name)}\n💰 Баланс: <b>{coins(balance)}</b>"
