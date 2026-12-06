@@ -1,0 +1,58 @@
+name: OwlSpinBot 24/7
+
+on:
+  schedule:
+    # Каждые 6 часов: один запуск живёт ~5 ч 40 мин, следующий подхватывает.
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+# Два процесса с одним токеном одновременно нельзя: Telegram отдаст
+# TelegramConflictError. Группа гарантирует один запуск за раз.
+concurrency:
+  group: owlspinbot-polling
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run-bot:
+    name: Polling
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore database
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: botdata-${{ github.run_id }}
+          restore-keys: |
+            botdata-
+
+      - name: Run bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          DB_PATH: data/bot.db
+          LOG_LEVEL: INFO
+        # SIGINT по таймауту: бот успевает вернуть ставки и закрыть базу.
+        run: timeout --signal=INT 20400 python -m bot.main || true
+
+      - name: Save database
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: botdata-${{ github.run_id }}
