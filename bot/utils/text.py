@@ -17,6 +17,9 @@ TRANSACTION_LABELS: dict[str, str] = {
     "admin_debit": "Списание админом",
     "admin_set": "Установка баланса",
     "admin_zero": "Обнуление баланса",
+    "promo": "Промокод",
+    "tip_in": "Чаевые",
+    "tip_out": "Чаевые",
 }
 
 

@@ -82,6 +82,35 @@ class Transaction:
 
 
 @dataclass(slots=True)
+class PromoCode:
+    code: str
+    amount: int
+    max_uses: int
+    uses: int
+    active: bool
+    created_at: datetime
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> "PromoCode":
+        return cls(
+            code=str(row["code"]),
+            amount=int(row["amount"]),
+            max_uses=int(row["max_uses"]),
+            uses=int(row["uses"]),
+            active=bool(row["active"]),
+            created_at=parse_dt(row["created_at"]) or datetime.min,
+        )
+
+    @property
+    def unlimited(self) -> bool:
+        return self.max_uses <= 0
+
+    @property
+    def uses_left(self) -> int | None:
+        return None if self.unlimited else max(0, self.max_uses - self.uses)
+
+
+@dataclass(slots=True)
 class AdminLog:
     id: int
     admin_id: int

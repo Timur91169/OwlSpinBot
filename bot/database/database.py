@@ -80,6 +80,25 @@ CREATE TABLE IF NOT EXISTS roulette_last_bets (
     payload    TEXT    NOT NULL,
     updated_at TEXT    NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS promocodes (
+    code       TEXT    PRIMARY KEY,
+    amount     INTEGER NOT NULL,
+    max_uses   INTEGER NOT NULL DEFAULT 0,
+    uses       INTEGER NOT NULL DEFAULT 0,
+    active     INTEGER NOT NULL DEFAULT 1,
+    created_by INTEGER,
+    created_at TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS promocode_uses (
+    code    TEXT    NOT NULL REFERENCES promocodes(code) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL,
+    used_at TEXT    NOT NULL,
+    PRIMARY KEY (code, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_promocode_uses_user ON promocode_uses(user_id);
 """
 
 
