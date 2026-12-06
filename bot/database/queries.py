@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime
 
 from bot.database.database import Database
 from bot.database.models import AdminLog, PromoCode, Transaction, User
@@ -347,13 +348,59 @@ async def deactivate_promocode(db: Database, code: str) -> bool:
     return True
 
 
-async def redeem_promocode(
-    db: Database, code: str, user_id: int
-) -> tuple[str, PromoCode | None]:
-    """Атомарно резервирует активацию промокода игроком.
+async def available_promocodes(db: Database, limit: int = 5) -> list[PromoCode]:
+    """Опубликованные коды, которые ещё можно активировать (новые первыми)."""
+    rows = await db.fetch_all(
+        """
+        SELECT * FROM promocodes
+        WHERE active = 1
+          AND (max_uses <= 0 OR uses < max_uses)
+          AND (expires_at IS NULL OR expires_at > ?)
+        ORDER BY created_at DESC, code ASC
+        LIMIT ?
+        """,
+        (to_db(now()), limit),
+    )
+    return [PromoCode.from_row(row) for row in rows]
 
-    Возвращает статус: `ok`, `not_found`, `inactive`, `used`, `exhausted`.
-    Монеты начисляет вызывающий код — только после статуса `ok`.
+
+async def set_promocode_photo(db: Database, code: str, file_id: str) -> bool:
+    """Прикрепляет фото к промокоду. `False` — кода нет."""
+    row = await db.fetch_one("SELECT 1 AS ok FROM promocodes WHERE code = ?", (code,))
+    if row is None:
+        return False
+    await db.execute(
+        "UPDATE promocodes SET photo_file_id = ? WHERE code = ?", (file_id, code)
+    )
+    return True
+
+
+async def set_promocode_expiry(
+    db: Database, code: str, expires_at: datetime | None
+) -> bool:
+    """Ставит (или снимает при `None`) срок действия промокода."""
+    row = await db.fetch_one("SELECT 1 AS ok FROM promocodes WHERE code = ?", (code,))
+    if row is None:
+        return False
+    await db.execute(
+        "UPDATE promocodes SET expires_at = ? WHERE code = ?",
+        (to_db(expires_at) if expires_at is not None else None, code),
+    )
+    return True
+
+
+async def claim_promocode(
+    db: Database, code: str, user_id: int
+) -> tuple[str, PromoCode | None, int | None]:
+    """Проверяет и активирует промокод одной транзакцией.
+
+    Внутри одной транзакции: проверки, уникальная запись активации,
+    инкремент счётчика, начисление монет и запись в историю. Поэтому
+    лимит нельзя превысить параллельными нажатиями, а монеты не начислятся
+    без отметки об активации (и наоборот).
+
+    Статусы: `ok`, `not_found`, `inactive`, `expired`, `used`, `exhausted`,
+    `no_user`. Возвращает статус, промокод и новый баланс.
     """
     timestamp = to_db(now())
     async with db.transaction() as connection:
@@ -363,11 +410,13 @@ async def redeem_promocode(
         row = await cursor.fetchone()
         await cursor.close()
         if row is None:
-            return "not_found", None
+            return "not_found", None, None
 
         promo = PromoCode.from_row(row)
         if not promo.active:
-            return "inactive", promo
+            return "inactive", promo, None
+        if promo.expired:
+            return "expired", promo, None
 
         used_cursor = await connection.execute(
             "SELECT 1 FROM promocode_uses WHERE code = ? AND user_id = ?",
@@ -376,10 +425,10 @@ async def redeem_promocode(
         already_used = await used_cursor.fetchone()
         await used_cursor.close()
         if already_used is not None:
-            return "used", promo
+            return "used", promo, None
 
         if not promo.unlimited and promo.uses >= promo.max_uses:
-            return "exhausted", promo
+            return "exhausted", promo, None
 
         try:
             await connection.execute(
@@ -387,12 +436,38 @@ async def redeem_promocode(
                 (code, user_id, timestamp),
             )
         except sqlite3.IntegrityError:
-            return "used", promo
+            await connection.rollback()
+            return "used", promo, None
 
         await connection.execute(
             "UPDATE promocodes SET uses = uses + 1 WHERE code = ?", (code,)
         )
-        return "ok", promo
+
+        updated = await connection.execute(
+            "UPDATE users SET balance = balance + ? WHERE id = ?",
+            (promo.amount, user_id),
+        )
+        if updated.rowcount == 0:
+            await updated.close()
+            await connection.rollback()
+            return "no_user", promo, None
+        await updated.close()
+
+        await connection.execute(
+            """
+            INSERT INTO transactions (user_id, counterparty_id, amount, kind, description, created_at)
+            VALUES (?, NULL, ?, 'promo', ?, ?)
+            """,
+            (user_id, promo.amount, f"Промокод {promo.code}", timestamp),
+        )
+
+        balance_cursor = await connection.execute(
+            "SELECT balance FROM users WHERE id = ?", (user_id,)
+        )
+        balance_row = await balance_cursor.fetchone()
+        await balance_cursor.close()
+
+    return "ok", promo, int(balance_row["balance"]) if balance_row else None
 
 
 # --------------------------------------------------------------------------- #
