@@ -348,6 +348,16 @@ async def deactivate_promocode(db: Database, code: str) -> bool:
     return True
 
 
+async def delete_promocode(db: Database, code: str) -> bool:
+    """Полностью удаляет промокод и историю его активаций. `False` — кода нет."""
+    row = await db.fetch_one("SELECT 1 AS ok FROM promocodes WHERE code = ?", (code,))
+    if row is None:
+        return False
+    await db.execute("DELETE FROM promocode_uses WHERE code = ?", (code,))
+    await db.execute("DELETE FROM promocodes WHERE code = ?", (code,))
+    return True
+
+
 async def available_promocodes(db: Database, limit: int = 5) -> list[PromoCode]:
     """Опубликованные коды, которые ещё можно активировать (новые первыми)."""
     rows = await db.fetch_all(
@@ -478,7 +488,7 @@ async def add_admin_log(
 ) -> None:
     await db.execute(
         "INSERT INTO admin_logs (admin_id, action, details, created_at) VALUES (?, ?, ?, ?)",
-        (admin_id, action, details, to_db(now())),
+        (admin_id, details, to_db(now())),
     )
 
 
