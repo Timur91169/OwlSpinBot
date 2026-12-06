@@ -20,10 +20,20 @@ def admin_menu_keyboard() -> InlineKeyboardMarkup:
     builder.button(text="👤 Пользователи", callback_data="adm:usr")
     builder.button(text="📊 Статистика", callback_data="adm:stats")
     builder.button(text="⚙️ Настройки", callback_data="adm:set")
+    builder.button(text="🎟 Промокоды", callback_data="adm:promo")
     builder.button(text="📢 Рассылка", callback_data="adm:broadcast")
     builder.button(text="📜 Логи", callback_data="adm:logs")
     builder.button(text="✖️ Закрыть", callback_data="adm:close")
-    builder.adjust(2, 2, 2, 1)
+    builder.adjust(2, 2, 2, 2)
+    return builder.as_markup()
+
+
+def promo_menu_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="➕ Создать код", callback_data="adm:promo:create")
+    builder.button(text="🔄 Обновить", callback_data="adm:promo:list")
+    builder.button(text="⬅️ Назад", callback_data="adm:menu")
+    builder.adjust(2, 1)
     return builder.as_markup()
 
 
@@ -67,6 +77,18 @@ def settings_menu_keyboard(settings_service: SettingsService) -> InlineKeyboardM
         callback_data="adm:set:welcome",
     )
     builder.button(
+        text=f"🫙 Чаевые «+»: {settings_service.tip_amount}",
+        callback_data="adm:set:tip",
+    )
+    builder.button(
+        text=(
+            "💬 Официальный чат: ✅"
+            if settings_service.official_chat
+            else "💬 Официальный чат: не задан"
+        ),
+        callback_data="adm:set:chat",
+    )
+    builder.button(
         text=f"🎡 Рулетка: {_toggle(settings_service.game_enabled(KEY_ROULETTE))}",
         callback_data="adm:set:toggle:roulette",
     )
@@ -83,7 +105,7 @@ def settings_menu_keyboard(settings_service: SettingsService) -> InlineKeyboardM
         callback_data="adm:set:minbet",
     )
     builder.button(text="⬅️ Назад", callback_data="adm:menu")
-    builder.adjust(1, 1, 3, 1, 1)
+    builder.adjust(2, 2, 3, 1, 1)
     return builder.as_markup()
 
 

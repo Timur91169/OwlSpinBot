@@ -9,4 +9,13 @@ class AdminFlow(StatesGroup):
     user = State()
     amount = State()
     text = State()
+    chat = State()
     confirm = State()
+
+
+class PromoFlow(StatesGroup):
+    """Создание промокода: код → награда → лимит активаций."""
+
+    code = State()
+    amount = State()
+    uses = State()

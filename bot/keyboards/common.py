@@ -6,12 +6,14 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 
-def profile_keyboard() -> InlineKeyboardMarkup:
+def profile_keyboard(official_chat: str | None = None) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="🎁 Бонус", callback_data="user:bonus")
     builder.button(text="🏆 Топ", callback_data="top:balance")
     builder.button(text="📜 История", callback_data="user:history")
     builder.adjust(2, 1)
+    if official_chat:
+        builder.row(InlineKeyboardButton(text="💬 Наш чат", url=official_chat))
     return builder.as_markup()
 
 
