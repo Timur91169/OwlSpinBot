@@ -453,6 +453,17 @@ async def claim_promocode(
             "UPDATE promocodes SET uses = uses + 1 WHERE code = ?", (code,)
         )
 
+        # Если лимит активаций исчерпан (или код был одноразовым),
+        # промокод удаляется полностью вместе с историей активаций,
+        # чтобы не «зависать» в списке и не требовать ручного /delpromo.
+        if not promo.unlimited and promo.uses + 1 >= promo.max_uses:
+            await connection.execute(
+                "DELETE FROM promocode_uses WHERE code = ?", (code,)
+            )
+            await connection.execute(
+                "DELETE FROM promocodes WHERE code = ?", (code,)
+            )
+
         updated = await connection.execute(
             "UPDATE users SET balance = balance + ? WHERE id = ?",
             (promo.amount, user_id),
@@ -492,7 +503,9 @@ async def add_admin_log(
     )
 
 
-async def get_admin_logs(db: Database, limit: int = 15) -> list[AdminLog]:
+async def get_admin_logs(
+    db: Database, limit: int = 15
+) -> list[AdminLog]:
     rows = await db.fetch_all(
         "SELECT * FROM admin_logs ORDER BY id DESC LIMIT ?", (limit,)
     )
