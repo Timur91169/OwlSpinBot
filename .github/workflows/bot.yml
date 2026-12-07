@@ -1,13 +1,20 @@
 name: OwlSpinBot 24/7
 
 on:
+  # Резервный режим, пока бот не перенесён на постоянный сервер (Docker на VPS).
+  # Один прогон живёт ~5 ч 40 мин (лимит job — 6 ч), поэтому расписание стоит
+  # каждые 10 минут: пока прогон идёт, очередной запуск ждёт в pending, а после
+  # завершения стартует почти сразу. Так простой — минуты, а не часы.
+  # После запуска на сервере выставите переменную репозитория VPS_ACTIVE=1
+  # (Settings → Secrets and variables → Actions → Variables), и расписание ниже
+  # перестанет стартовать второй процесс с тем же токеном.
   schedule:
-    # Каждые 6 часов: один запуск живёт ~5 ч 40 мин, следующий подхватывает.
-    - cron: "0 */6 * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 # Два процесса с одним токеном одновременно нельзя: Telegram отдаст
-# TelegramConflictError. Группа гарантирует один запуск за раз.
+# TelegramConflictError. Группа гарантирует один запуск за раз: прогон в
+# pending заменяется следующим, а работающий не прерывается.
 concurrency:
   group: owlspinbot-polling
   cancel-in-progress: false
@@ -20,6 +27,10 @@ jobs:
     name: Polling
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    # Основной хостинг — постоянный сервер с docker compose (restart: always
+    # плюс healthcheck по heartbeat). Пока VPS_ACTIVE не выставлена, этот workflow
+    # остаётся страховкой, чтобы бот не замолчал во время переезда.
+    if: vars.VPS_ACTIVE != '1'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
