@@ -225,6 +225,84 @@ async def all_user_ids(db: Database) -> list[int]:
     return [int(row["id"]) for row in rows]
 
 
+async def user_ids_active_since(db: Database, since_iso: str) -> list[int]:
+    """ID незабаненных игроков, заходивших начиная с `since_iso`."""
+    rows = await db.fetch_all(
+        "SELECT id FROM users WHERE is_banned = 0 AND last_seen_at >= ?",
+        (since_iso,),
+    )
+    return [int(row["id"]) for row in rows]
+
+
+async def user_ids_sleeping_since(db: Database, before_iso: str) -> list[int]:
+    """ID незабаненных игроков, не заходивших с `before_iso` (или ни разу)."""
+    rows = await db.fetch_all(
+        """
+        SELECT id FROM users
+        WHERE is_banned = 0
+          AND (last_seen_at IS NULL OR last_seen_at < ?)
+        """,
+        (before_iso,),
+    )
+    return [int(row["id"]) for row in rows]
+
+
+async def user_ids_registered_since(db: Database, since_iso: str) -> list[int]:
+    """ID незабаненных игроков, зарегистрированных начиная с `since_iso`."""
+    rows = await db.fetch_all(
+        "SELECT id FROM users WHERE is_banned = 0 AND registered_at >= ?",
+        (since_iso,),
+    )
+    return [int(row["id"]) for row in rows]
+
+
+async def list_users(
+    db: Database, offset: int = 0, limit: int = 10
+) -> tuple[list[User], int]:
+    """Страница игроков по убыванию баланса и общее количество."""
+    total = await total_users(db)
+    rows = await db.fetch_all(
+        "SELECT * FROM users ORDER BY balance DESC, id ASC LIMIT ? OFFSET ?",
+        (limit, max(0, offset)),
+    )
+    return [User.from_row(row) for row in rows], total
+
+
+async def search_users(
+    db: Database, query: str, offset: int = 0, limit: int = 10
+) -> tuple[list[User], int]:
+    """Поиск по ID, @username или имени без учёта регистра (в том числе кириллицы).
+
+    SQLite не умеет LOWER() для кириллицы, поэтому имя фильтруется в Python,
+    а из базы берутся только лёгкие колонки — схема БД не меняется.
+    """
+    needle = (query or "").strip().lstrip("@").casefold()
+    if not needle:
+        return await list_users(db, offset, limit)
+
+    rows = await db.fetch_all(
+        "SELECT id, username, first_name FROM users ORDER BY balance DESC, id ASC"
+    )
+    matched = [
+        int(row["id"])
+        for row in rows
+        if needle in str(row["id"])
+        or needle in (row["username"] or "").casefold()
+        or needle in (row["first_name"] or "").casefold()
+    ]
+
+    page_ids = matched[max(0, offset) : max(0, offset) + limit]
+    if not page_ids:
+        return [], len(matched)
+
+    placeholders = ",".join("?" for _ in page_ids)
+    full_rows = await db.fetch_all(
+        f"SELECT * FROM users WHERE id IN ({placeholders})", tuple(page_ids)
+    )
+    by_id = {int(row["id"]): User.from_row(row) for row in full_rows}
+    return [by_id[user_id] for user_id in page_ids if user_id in by_id], len(matched)
+
+
 # --------------------------------------------------------------------------- #
 # Транзакции
 # --------------------------------------------------------------------------- #
@@ -259,6 +337,67 @@ async def get_transactions(
 async def total_transactions(db: Database) -> int:
     row = await db.fetch_one("SELECT COUNT(*) AS c FROM transactions")
     return int(row["c"]) if row else 0
+
+
+async def transaction_totals_since(
+    db: Database, since_iso: str
+) -> dict[str, tuple[int, int]]:
+    """Суммы и количество транзакций по видам начиная с `since_iso`."""
+    rows = await db.fetch_all(
+        """
+        SELECT kind, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
+        FROM transactions
+        WHERE created_at >= ?
+        GROUP BY kind
+        """,
+        (since_iso,),
+    )
+    return {
+        str(row["kind"]): (int(row["count"]), int(row["total"])) for row in rows
+    }
+
+
+async def players_in_games_since(db: Database, since_iso: str) -> int:
+    """Сколько разных игроков делали ставки начиная с `since_iso`."""
+    row = await db.fetch_one(
+        """
+        SELECT COUNT(DISTINCT user_id) AS c FROM transactions
+        WHERE kind = 'bet' AND created_at >= ?
+        """,
+        (since_iso,),
+    )
+    return int(row["c"]) if row else 0
+
+
+async def game_stakes_since(
+    db: Database, since_iso: str
+) -> list[tuple[str, int, int]]:
+    """Ставки по играм за период: (игра, количество, сумма ставок).
+
+    Тип игры берётся из описания транзакции: схема БД не меняется, а все
+    ставки пишутся с префиксом игры («Рулетка: …», «Дуэль: …», «Крестики-нолики: …»).
+    """
+    rows = await db.fetch_all(
+        """
+        SELECT
+            CASE
+                WHEN description LIKE 'Рулетка:%' THEN 'Рулетка'
+                WHEN description LIKE 'Дуэль:%' THEN 'Дуэль'
+                WHEN description LIKE 'Крестики-нолики:%' THEN 'Крестики-нолики'
+                ELSE 'Другое'
+            END AS game,
+            COUNT(*) AS bets,
+            COALESCE(SUM(-amount), 0) AS staked
+        FROM transactions
+        WHERE kind = 'bet' AND created_at >= ?
+        GROUP BY game
+        ORDER BY staked DESC
+        """,
+        (since_iso,),
+    )
+    return [
+        (str(row["game"]), int(row["bets"]), int(row["staked"])) for row in rows
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -503,9 +642,7 @@ async def add_admin_log(
     )
 
 
-async def get_admin_logs(
-    db: Database, limit: int = 15
-) -> list[AdminLog]:
+async def get_admin_logs(db: Database, limit: int = 15) -> list[AdminLog]:
     rows = await db.fetch_all(
         "SELECT * FROM admin_logs ORDER BY id DESC LIMIT ?", (limit,)
     )
