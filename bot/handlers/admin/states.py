@@ -7,6 +7,7 @@ class AdminFlow(StatesGroup):
     """Единый сценарий: цель → сумма → подтверждение."""
 
     user = State()
+    user_search = State()
     amount = State()
     text = State()
     chat = State()
