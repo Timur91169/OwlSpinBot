@@ -52,6 +52,26 @@ jobs:
           restore-keys: |
             botdata-
 
+      - name: Check database
+        # Кэш Actions может отдать повреждённый или недописанный файл
+        # (эвикция, обрыв записи). Прогон не валим: строку с результатом
+        # видно в логе шага, а бот сообщит о проблеме при старте.
+        run: |
+          if [ -f data/bot.db ]; then
+            python - <<'PY'
+            import sqlite3
+            try:
+                connection = sqlite3.connect("data/bot.db")
+                row = connection.execute("PRAGMA quick_check").fetchone()
+                print("SQLite quick_check:", row[0] if row else "нет ответа")
+                connection.close()
+            except sqlite3.DatabaseError as error:
+                print(f"ВНИМАНИЕ: база не читается: {error}")
+            PY
+          else
+            echo "Базы нет — создастся при первом запуске"
+          fi
+
       - name: Run bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
