@@ -332,7 +332,7 @@ async def execute_action(
 
     if action == "tip" and amount is not None:
         await settings_service.set(KEY_TIP, amount)
-        await log_admin(db, admin_id, "Изменнил чаевые «+»", f"{amount}")
+        await log_admin(db, admin_id, "Изменил чаевые «+»", f"{amount}")
         return f"✅ Ответ «+» теперь отправляет <b>{fmt_amount(amount)}</b> 🪙"
 
     if action == "min_bet" and amount is not None:
