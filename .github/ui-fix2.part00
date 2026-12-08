@@ -1,0 +1,266 @@
+--- a/bot/handlers/user/games/roulette.py
++++ b/bot/handlers/user/games/roulette.py
+@@ -83,4 +83,7 @@
+ EPHEMERAL_TTL = 5.0
+-# Антиспам: между действиями одного игрока в одном чате — пауза 5 секунд.
+-ACTION_COOLDOWN = 5.0
++# Антиспам: по умолчанию между действиями одного игрока в чате — пауза
++# 5 секунд. Значение меняется в админке (0 — пауза выключена).
++DEFAULT_ACTION_COOLDOWN = 5.0
++# Через сколько секунд запись о действии можно выбросить из памяти.
++_ACTION_TTL = 60.0
+ 
+@@ -91,4 +94,8 @@
+ 
+-def _cooldown_left(chat_id: int, user_id: int) -> float | None:
++def _cooldown_left(
++    chat_id: int, user_id: int, cooldown: float = DEFAULT_ACTION_COOLDOWN
++) -> float | None:
+     """Сколько секунд ещё ждать. None — можно действовать."""
++    if cooldown <= 0:
++        return None
+     last = _LAST_ACTION.get((chat_id, user_id))
+@@ -96,3 +103,3 @@
+         return None
+-    left = ACTION_COOLDOWN - (time.monotonic() - last)
++    left = cooldown - (time.monotonic() - last)
+     return left if left > 0 else None
+@@ -105,3 +112,3 @@
+         for key, seen_at in list(_LAST_ACTION.items()):
+-            if timestamp - seen_at > ACTION_COOLDOWN * 4:
++            if timestamp - seen_at > _ACTION_TTL:
+                 _LAST_ACTION.pop(key, None)
+@@ -149,5 +156,9 @@
+ 
+-async def _cooldown_reply(message: Message, user: User) -> bool:
++async def _cooldown_reply(
++    message: Message, user: User, settings_service: SettingsService
++) -> bool:
+     """True — действие заблокировано паузой, игроку уже сказали подождать."""
+-    left = _cooldown_left(message.chat.id, user.id)
++    left = _cooldown_left(
++        message.chat.id, user.id, settings_service.roulette_cooldown
++    )
+     if left is None:
+@@ -317,5 +328,9 @@
+             net = payout - staked
++            # Ставка остаётся в строке выигрыша: по ней видно, сколько было
++            # поставлено и сколько пришло сверху, даже если сообщение об
++            # принятой ставке уже удалилось.
+             lines.append(
+-                f"• {mention(user_id, name)} — "
+-                f"<b>+{fmt_amount(payout)}</b> ({'+' if net >= 0 else ''}{fmt_amount(net)})"
++                f"• {mention(user_id, name)} — ставка "
++                f"{fmt_amount(staked)} → <b>+{fmt_amount(payout)}</b> "
++                f"({'+' if net >= 0 else ''}{fmt_amount(net)})"
+             )
+@@ -433,2 +448,9 @@
+     private = message.chat.type == "private"
++    # Новый раунд поверх незавершённого запрещён: пока крутится колесо,
++    # ставки старого раунда ещё не рассчитаны.
++    if roulette.spin_in_progress(message.chat.id):
++        await message.reply(
++            "🎡 Предыдущий раунд ещё завершается — дождитесь результата."
++        )
++        return
+     panel = roulette_panel_keyboard(_quick_amounts(settings_service.min_bet))
+@@ -589,3 +611,3 @@
+         return
+-    if not skip_cooldown and await _cooldown_reply(message, user):
++    if not skip_cooldown and await _cooldown_reply(message, user, settings_service):
+         return
+@@ -624,2 +646,3 @@
+     economy: EconomyService,
++    settings_service: SettingsService,
+     *,
+@@ -627,3 +650,3 @@
+ ) -> None:
+-    if not skip_cooldown and await _cooldown_reply(message, user):
++    if not skip_cooldown and await _cooldown_reply(message, user, settings_service):
+         return
+@@ -675,3 +698,3 @@
+ ) -> None:
+-    if not skip_cooldown and await _cooldown_reply(message, user):
++    if not skip_cooldown and await _cooldown_reply(message, user, settings_service):
+         return
+@@ -752,3 +775,3 @@
+ ) -> None:
+-    if not skip_cooldown and await _cooldown_reply(message, user):
++    if not skip_cooldown and await _cooldown_reply(message, user, settings_service):
+         return
+@@ -758,4 +781,3 @@
+ 
+-    round_ = roulette.get(message.chat.id)
+-    if round_ is not None and round_.spinning:
++    if roulette.spin_in_progress(message.chat.id):
+         await _send_temp(
+@@ -764,2 +786,3 @@
+         return
++    round_ = roulette.get(message.chat.id)
+ 
+@@ -862,3 +885,3 @@
+         return
+-    if roulette.get(chat_id) is not None:
++    if roulette.get(chat_id) is not None or roulette.spin_in_progress(chat_id):
+         return
+@@ -949,3 +972,3 @@
+     chat_id = message.chat.id
+-    if not skip_cooldown and await _cooldown_reply(message, user):
++    if not skip_cooldown and await _cooldown_reply(message, user, settings_service):
+         return
+@@ -960,6 +983,11 @@
+ 
+-    lock = roulette.spin_lock(chat_id)
+-    if lock.locked():
++    # Второй круг поверх незавершённого запрещён: иначе два расчёта
++    # одного раунда могли бы выдать результат дважды.
++    if roulette.spin_in_progress(chat_id):
++        await _send_temp(
++            message, "🎡 Раунд уже завершается — дождитесь результата.", reply=True
++        )
+         return
+ 
++    lock = roulette.spin_lock(chat_id)
+     async with lock:
+@@ -1091,5 +1119,18 @@
+ @router.callback_query(F.data == "rl:help")
+-async def cb_rules(callback: CallbackQuery) -> None:
+-    if callback.message:
+-        await callback.message.answer(HELP_LINES)
++async def cb_rules(
++    callback: CallbackQuery, user: User, settings_service: SettingsService
++) -> None:
++    """Правила тоже под паузой: иначе ими можно было обходить антиспам."""
++    message = callback.message
++    if message is None:
++        await callback.answer()
++        return
++    left = _cooldown_left(
++        message.chat.id, user.id, settings_service.roulette_cooldown
++    )
++    if left is not None:
++        await callback.answer(f"⏳ Подождите {math.ceil(left)} с", show_alert=True)
++        return
++    _mark_action(message.chat.id, user.id)
++    await message.answer(HELP_LINES)
+     await callback.answer()
+@@ -1120,8 +1161,4 @@
+ 
+-    if action == "help":
+-        await cb_rules(callback)
+-        return
+-
+-    # Антиспам: между нажатиями кнопок — пауза 5 секунд.
+-    left = _cooldown_left(chat_id, user.id)
++    # Антиспам: между нажатиями кнопок — пауза из настроек (по умолчанию 5 с).
++    left = _cooldown_left(chat_id, user.id, settings_service.roulette_cooldown)
+     if left is not None:
+@@ -1154,3 +1191,5 @@
+         await callback.answer("↩️ Отменяю")
+-        await cancel_bets(message, user, roulette, economy, skip_cooldown=True)
++        await cancel_bets(
++            message, user, roulette, economy, settings_service, skip_cooldown=True
++        )
+         fresh = await get_user(db, user.id) or user
+--- a/bot/services/roulette.py
++++ b/bot/services/roulette.py
+@@ -348,2 +348,14 @@
+ 
++    def spin_in_progress(self, chat_id: int) -> bool:
++        """True — в чате уже идёт вращение (или раунд ещё завершается).
++
++        Нужен, чтобы нельзя было открыть новый раунд поверх незавершённого:
++        иначе ставки старого раунда теряли бы связь с результатом.
++        """
++        round_ = self._rounds.get(chat_id)
++        if round_ is not None and round_.spinning:
++            return True
++        lock = self._locks.get(chat_id)
++        return lock is not None and lock.locked()
++
+     def cleanup(
+@@ -382,2 +394,2 @@
+     """
+-    return secrets.randbelow(SLOT_COUNT)
+\ No newline at end of file
++    return secrets.randbelow(SLOT_COUNT)
+--- a/bot/services/settings.py
++++ b/bot/services/settings.py
+@@ -16,2 +16,5 @@
+ KEY_TICTACTOE = "tictactoe_enabled"
++KEY_ROULETTE_COOLDOWN = "roulette_cooldown"
++# ID модераторов через запятую: им доступна админ-панель, но они не в ADMIN_IDS.
++KEY_MODERATORS = "moderator_ids"
+ 
+@@ -38,2 +41,4 @@
+             KEY_TICTACTOE: "1",
++            KEY_ROULETTE_COOLDOWN: "5",
++            KEY_MODERATORS: "",
+         }
+@@ -83 +88,41 @@
+         return self.get_bool(key)
++
++    @property
++    def roulette_cooldown(self) -> int:
++        """Пауза между действиями в рулетке в секундах (0 — без паузы)."""
++        try:
++            return max(0, int(self._cache.get(KEY_ROULETTE_COOLDOWN, "5")))
++        except ValueError:
++            return 5
++
++    @property
++    def moderator_ids(self) -> set[int]:
++        """Модераторы, добавленные из админки."""
++        raw = self.get_str(KEY_MODERATORS)
++        result: set[int] = set()
++        for part in raw.replace(";", ",").split(","):
++            part = part.strip()
++            if part.lstrip("-").isdigit():
++                result.add(int(part))
++        return result
++
++    def is_moderator(self, user_id: int) -> bool:
++        return user_id in self.moderator_ids
++
++    async def add_moderator(self, user_id: int) -> bool:
++        """True — добавлен, False — уже был модератором."""
++        ids = self.moderator_ids
++        if user_id in ids:
++            return False
++        ids.add(user_id)
++        await self.set(KEY_MODERATORS, ",".join(str(item) for item in sorted(ids)))
++        return True
++
++    async def remove_moderator(self, user_id: int) -> bool:
++        """True — убран, False — его не было в списке."""
++        ids = self.moderator_ids
++        if user_id not in ids:
++            return False
++        ids.discard(user_id)
++        await self.set(KEY_MODERATORS, ",".join(str(item) for item in sorted(ids)))
++        return True
+--- a/bot/utils/filters.py
++++ b/bot/utils/filters.py
+@@ -5,2 +5,3 @@
+ from collections.abc import Iterable
++from typing import TYPE_CHECKING
+ 
+@@ -11,2 +12,5 @@
+ 
++if TYPE_CHECKING:
++    from bot.services.settings import SettingsService
++
+ 
+@@ -36,7 +40,15 @@
+ class IsAdmin(BaseFilter):
+-    """Пользователь входит в список админов из конфига."""
++    """Админ из ADMIN_IDS или модератор, добавленный через админ-панель."""
+ 
+-    async def __call__(self, event: TelegramObject) -> bool:
++    async def __call__(
++        self,
++        event: TelegramObject,
++        settings_service: "SettingsService | None" = None,
++    ) -> bool:
+         user = getattr(event, "from_user", None)
+-        return user is not None and user.id in get_settings().admin_ids
