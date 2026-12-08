@@ -1,0 +1,292 @@
++        if user is None:
++            return False
++        if user.id in get_settings().admin_ids:
++            return True
++        return settings_service is not None and settings_service.is_moderator(user.id)
+ 
+--- a/bot/handlers/admin/settings.py
++++ b/bot/handlers/admin/settings.py
+@@ -9,7 +9,17 @@
+ 
++from bot.config import get_settings
+ from bot.database.database import Database
+-from bot.handlers.admin.common import admin_router, log_admin
++from bot.handlers.admin.common import (
++    admin_router,
++    format_target_summary,
++    log_admin,
++    resolve_target,
++)
+ from bot.handlers.admin.flows import begin_amount_flow
+ from bot.handlers.admin.states import AdminFlow
+-from bot.keyboards.admin import flow_cancel_keyboard, settings_menu_keyboard
++from bot.keyboards.admin import (
++    flow_cancel_keyboard,
++    moderators_keyboard,
++    settings_menu_keyboard,
++)
+ from bot.services.settings import (
+@@ -20,2 +30,3 @@
+     KEY_ROULETTE,
++    KEY_ROULETTE_COOLDOWN,
+     KEY_TICTACTOE,
+@@ -44,3 +55,6 @@
+     "<code>/setchat off</code> — убрать ссылку\n"
+-    "<code>/toggle roulette</code> — включить/выключить игру"
++    "<code>/setcooldown 5</code> — пауза между кнопками рулетки (0 — без паузы)\n"
++    "<code>/toggle roulette</code> — включить/выключить игру\n\n"
++    "Модераторы добавляются кнопкой ниже: они видят админ-панель, "
++    "но их можно убрать в любой момент."
+ )
+@@ -48,2 +62,27 @@
+ 
++def _parse_cooldown(raw: str | None) -> int | None:
++    """Секунды кулдауна: 0 — без паузы, максимум — час."""
++    value = (raw or "").strip()
++    if not value.isdigit():
++        return None
++    number = int(value)
++    return number if number <= 3600 else None
++
++
++def moderators_text(settings_service: SettingsService) -> str:
++    ids = sorted(settings_service.moderator_ids)
++    lines = [
++        "🧑‍⚖️ <b>Модераторы</b>",
++        "",
++        "Модераторы видят эту админ-панель и могут выполнять действия.",
++        "Админов из ADMIN_IDS убрать здесь нельзя.",
++        "",
++    ]
++    if ids:
++        lines.append("Сейчас: " + ", ".join(f"<code>{item}</code>" for item in ids))
++    else:
++        lines.append("Пока никого не добавлено.")
++    return "\n".join(lines)
++
++
+ @router.callback_query(F.data == "adm:set")
+@@ -80,2 +119,96 @@
+ 
++@router.callback_query(F.data == "adm:set:cooldown")
++async def cb_cooldown(callback: CallbackQuery, state: FSMContext) -> None:
++    await begin_amount_flow(
++        callback, state, "cooldown", admin_id=callback.from_user.id
++    )
++
++
++@router.callback_query(F.data == "adm:set:mods")
++async def cb_mods(
++    callback: CallbackQuery, state: FSMContext, settings_service: SettingsService
++) -> None:
++    await state.clear()
++    if callback.message:
++        await callback.message.edit_text(
++            moderators_text(settings_service),
++            reply_markup=moderators_keyboard(settings_service.moderator_ids),
++        )
++    await callback.answer()
++
++
++@router.callback_query(F.data == "adm:set:mods:add")
++async def cb_mods_add(callback: CallbackQuery, state: FSMContext) -> None:
++    await state.clear()
++    await state.set_state(AdminFlow.moderator)
++    if callback.message:
++        await callback.message.answer(
++            "🧑‍⚖️ <b>Новый модератор</b>\n\n"
++            "Отправьте ID игрока или @username. Игрок должен хотя бы раз "
++            "запускать бота.",
++            reply_markup=flow_cancel_keyboard(),
++        )
++    await callback.answer()
++
++
++@router.message(AdminFlow.moderator, F.text)
++async def flow_moderator(
++    message: Message,
++    state: FSMContext,
++    db: Database,
++    settings_service: SettingsService,
++) -> None:
++    raw = (message.text or "").strip()
++    if raw.lower() in {"отмена", "cancel", "/cancel"}:
++        await state.clear()
++        await message.answer("❌ Действие отменено.")
++        return
++
++    user = await resolve_target(db, raw)
++    if user is None:
++        await message.answer(
++            "❌ Игрок не найден. Отправьте числовой ID или @username."
++        )
++        return
++    if user.id in get_settings().admin_ids:
++        await state.clear()
++        await message.answer("ℹ️ Этот игрок уже админ из ADMIN_IDS.")
++        return
++
++    added = await settings_service.add_moderator(user.id)
++    await state.clear()
++    if added:
++        await log_admin(
++            db, message.from_user.id, "Добавил модератора", f"{user.id}"
++        )
++        text = f"✅ {format_target_summary(user)} назначен модератором."
++    else:
++        text = f"ℹ️ {format_target_summary(user)} уже модератор."
++    await message.answer(
++        text, reply_markup=moderators_keyboard(settings_service.moderator_ids)
++    )
++
++
++@router.callback_query(F.data.startswith("adm:set:mods:del:"))
++async def cb_mods_delete(
++    callback: CallbackQuery, db: Database, settings_service: SettingsService
++) -> None:
++    raw = (callback.data or "").rsplit(":", 1)[-1]
++    if not raw.isdigit():
++        await callback.answer("Кнопка устарела", show_alert=True)
++        return
++    user_id = int(raw)
++    removed = await settings_service.remove_moderator(user_id)
++    if removed:
++        await log_admin(
++            db, callback.from_user.id, "Убрал модератора", f"{user_id}"
++        )
++    if callback.message:
++        await callback.message.edit_text(
++            moderators_text(settings_service),
++            reply_markup=moderators_keyboard(settings_service.moderator_ids),
++        )
++    await callback.answer("Модератор убран" if removed else "Его уже нет в списке")
++
++
+ @router.callback_query(F.data == "adm:set:chat")
+@@ -174,2 +307,26 @@
+     )
++
++
++@router.message(Command("setcooldown"))
++async def cmd_setcooldown(
++    message: Message,
++    command: CommandObject,
++    db: Database,
++    settings_service: SettingsService,
++) -> None:
++    seconds = _parse_cooldown(command.args)
++    if seconds is None:
++        await message.answer(
++            "Формат: <code>/setcooldown 5</code>\n"
++            "0 — без паузы, максимум 3600 секунд."
++        )
++        return
++    await settings_service.set(KEY_ROULETTE_COOLDOWN, seconds)
++    await log_admin(
++        db, message.from_user.id, "Изменил кулдаун рулетки", f"{seconds} с"
++    )
++    await message.answer(
++        f"⏳ Пауза между кнопками рулетки: <b>{seconds}</b> с"
++        + (" (выключена)" if seconds == 0 else "")
++    )
+ 
+--- a/bot/handlers/admin/flows.py
++++ b/bot/handlers/admin/flows.py
+@@ -43,2 +43,3 @@
+     KEY_MIN_BET,
++    KEY_ROULETTE_COOLDOWN,
+     KEY_TIP,
+@@ -53,3 +54,12 @@
+ 
+-AMOUNT_ACTIONS = {"credit", "debit", "set", "bonus", "welcome", "min_bet", "tip"}
++AMOUNT_ACTIONS = {
++    "credit",
++    "debit",
++    "set",
++    "bonus",
++    "welcome",
++    "min_bet",
++    "tip",
++    "cooldown",
++}
+ NO_CONFIRM_ACTIONS = {"info", "history"}
+@@ -67,2 +77,3 @@
+     "tip": "изменить чаевые за ответ «+»",
++    "cooldown": "изменить паузу кнопок рулетки (секунды)",
+     "broadcast": "отправить рассылку",
+@@ -106,2 +117,3 @@
+         "tip": "Сколько монет отправлять, когда отвечают «+» на сообщение игрока?",
++        "cooldown": "Пауза между кнопками рулетки в секундах (0 — без паузы):",
+     }
+@@ -404,3 +416,3 @@
+     else:
+-        if action not in {"bonus", "welcome", "min_bet"}:
++        if action not in {"bonus", "welcome", "min_bet", "cooldown"}:
+             lines.append(
+@@ -410,3 +422,6 @@
+         if amount is not None:
+-            lines.append(f"💵 Сумма: <b>{fmt_amount(amount)}</b> 🪙")
++            if action == "cooldown":
++                lines.append(f"⏳ Пауза: <b>{amount}</b> с")
++            else:
++                lines.append(f"💵 Сумма: <b>{fmt_amount(amount)}</b> 🪙")
+     if action == "ban":
+@@ -467,2 +482,10 @@
+ 
++    if action == "cooldown" and amount is not None:
++        seconds = max(0, min(amount, 3600))
++        await settings_service.set(KEY_ROULETTE_COOLDOWN, seconds)
++        await log_admin(db, admin_id, "Изменил кулдаун рулетки", f"{seconds} с")
++        return f"✅ Пауза кнопок рулетки: <b>{seconds}</b> с" + (
++            " (выключена)" if seconds == 0 else ""
++        )
++
+     if target_id is None:
+--- a/bot/handlers/admin/states.py
++++ b/bot/handlers/admin/states.py
+@@ -13,2 +13,3 @@
+     chat = State()
++    moderator = State()
+     confirm = State()
+--- a/bot/handlers/admin/menu.py
++++ b/bot/handlers/admin/menu.py
+@@ -36,2 +36,3 @@
+ /setchat &lt;ссылка&gt; — официальный чат (off — убрать)
++/setcooldown &lt;сек&gt; — пауза кнопок рулетки (0 — без паузы)
+ /toggle &lt;roulette|duel|ttt&gt; — вкл/выкл игру
+@@ -50,2 +51,6 @@
+ 
++<b>Модераторы</b>
++«Настройки» → «Модераторы»: добавить игрока по ID или @нику
++и убрать его тем же списком.
++
+ <b>Промокоды</b>
+--- a/bot/keyboards/admin.py
++++ b/bot/keyboards/admin.py
+@@ -163,4 +163,25 @@
+     )
++    builder.button(
++        text=f"⏳ Кулдаун рулетки: {settings_service.roulette_cooldown} с",
++        callback_data="adm:set:cooldown",
++    )
++    builder.button(
++        text=f"🧑‍⚖️ Модераторы: {len(settings_service.moderator_ids)}",
++        callback_data="adm:set:mods",
++    )
+     builder.button(text="⬅️ Назад", callback_data="adm:menu")
+-    builder.adjust(2, 2, 3, 1, 1)
++    builder.adjust(2, 2, 3, 3, 1)
++    return builder.as_markup()
++
++
++def moderators_keyboard(moderator_ids: set[int]) -> InlineKeyboardMarkup:
++    """Список модераторов: убрать любого и добавить нового."""
++    builder = InlineKeyboardBuilder()
++    for user_id in sorted(moderator_ids):
++        builder.button(
++            text=f"➖ {user_id}", callback_data=f"adm:set:mods:del:{user_id}"
++        )
++    builder.button(text="➕ Добавить модератора", callback_data="adm:set:mods:add")
++    builder.button(text="⬅️ Назад", callback_data="adm:set")
++    builder.adjust(*([1] * len(moderator_ids)), 1, 1)
+     return builder.as_markup()
