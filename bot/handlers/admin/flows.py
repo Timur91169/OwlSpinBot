@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 
 from aiogram import Bot, F
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from bot.database.database import Database
 from bot.database.models import User
 from bot.database.queries import (
-    all_user_ids,
     get_transactions,
     get_user,
     set_ban,
@@ -26,6 +26,7 @@ from bot.handlers.admin.common import (
 from bot.handlers.admin.states import AdminFlow
 from bot.keyboards.admin import back_to_menu_keyboard, confirm_keyboard, flow_cancel_keyboard
 from bot.services.economy import EconomyService, InsufficientFunds
+from bot.services.audience import recipient_ids, segment_title
 from bot.services.notify import notify_user
 from bot.services.settings import (
     KEY_DAILY_BONUS,
@@ -99,13 +100,16 @@ async def begin_amount_flow(
     await callback.answer()
 
 
-async def begin_broadcast(callback: CallbackQuery, state: FSMContext) -> None:
+async def begin_broadcast(
+    callback: CallbackQuery, state: FSMContext, segment: str = "all"
+) -> None:
     await state.clear()
     await state.set_state(AdminFlow.text)
-    await state.update_data(action="broadcast")
+    await state.update_data(action="broadcast", segment=segment)
     if callback.message:
         await callback.message.answer(
-            "📢 Отправьте текст рассылки (HTML поддерживается):",
+            f"📢 Аудитория: <b>{segment_title(segment)}</b>\n\n"
+            "Отправьте текст рассылки (HTML поддерживается):",
             reply_markup=flow_cancel_keyboard(),
         )
     await callback.answer()
@@ -197,11 +201,14 @@ async def flow_broadcast_text(message: Message, state: FSMContext, db: Database)
         await message.answer("❌ Рассылка отменена.")
         return
 
-    recipients = len(await all_user_ids(db))
+    data = await state.get_data()
+    segment = str(data.get("segment", "all"))
+    recipients = len(await recipient_ids(db, segment))
     await state.update_data(text=text, recipients=recipients)
     await state.set_state(AdminFlow.confirm)
     await message.answer(
         f"📢 <b>Черновик рассылки</b>\n\n{text}\n\n"
+        f"👥 Аудитория: <b>{segment_title(segment)}</b>\n"
         f"Получателей: <b>{recipients}</b>\n\nОтправить?",
         reply_markup=confirm_keyboard(),
     )
@@ -268,6 +275,9 @@ async def render_confirmation(data: dict) -> str:
 
     lines = [f"⚠️ <b>Подтвердите действие:</b> {ACTION_TITLES.get(action, action)}", ""]
     if action == "broadcast":
+        lines.append(
+            f"👥 Аудитория: <b>{segment_title(str(data.get('segment', 'all')))}</b>"
+        )
         lines.append(f"Получателей: <b>{data.get('recipients', 0)}</b>")
     else:
         if action not in {"bonus", "welcome", "min_bet"}:
@@ -303,7 +313,9 @@ async def execute_action(
     amount: int | None = data.get("amount")
 
     if action == "broadcast":
-        return await _broadcast(bot, db, data.get("text", ""), admin_id)
+        return await _broadcast(
+            bot, db, data.get("text", ""), admin_id, str(data.get("segment", "all"))
+        )
 
     if action == "bonus" and amount is not None:
         await settings_service.set(KEY_DAILY_BONUS, amount)
@@ -320,7 +332,7 @@ async def execute_action(
 
     if action == "tip" and amount is not None:
         await settings_service.set(KEY_TIP, amount)
-        await log_admin(db, admin_id, "Изменил чаевые «+»", f"{amount}")
+        await log_admin(db, admin_id, "Изменнил чаевые «+»", f"{amount}")
         return f"✅ Ответ «+» теперь отправляет <b>{fmt_amount(amount)}</b> 🪙"
 
     if action == "min_bet" and amount is not None:
@@ -411,20 +423,37 @@ async def execute_action(
     return "❌ Неизвестное действие."
 
 
-async def _broadcast(bot: Bot, db: Database, text: str, admin_id: int) -> str:
+async def _broadcast(
+    bot: Bot, db: Database, text: str, admin_id: int, segment: str = "all"
+) -> str:
     if not text.strip():
         return "❌ Пустой текст рассылки."
-    recipients = await all_user_ids(db)
+    recipients = await recipient_ids(db, segment)
     sent = 0
+    blocked = 0
     failed = 0
     for user_id in recipients:
         try:
             await bot.send_message(user_id, text, disable_web_page_preview=True)
             sent += 1
-        except Exception:
+        except TelegramForbiddenError:
+            blocked += 1
+        except TelegramAPIError:
             failed += 1
-        await asyncio.sleep(0.04)
+        except Exception:  # noqa: BLE001 — одна ошибка не должна рвать рассылку
+            failed += 1
+        await asyncio.sleep(0.05)
     await log_admin(
-        db, admin_id, "Рассылка", f"отправлено={sent}, ошибок={failed}"
+        db,
+        admin_id,
+        "Рассылка",
+        f"{segment_title(segment)}: отправлено={sent}, "
+        f"заблокировали={blocked}, ошибок={failed}",
     )
-    return f"📢 Рассылка завершена.\n✅ Доставлено: <b>{sent}</b>\n⚠️ Ошибок: <b>{failed}</b>"
+    return (
+        f"📢 Рассылка завершена.\n"
+        f"👥 Аудитория: <b>{segment_title(segment)}</b>\n"
+        f"✅ Доставлено: <b>{sent}</b>\n"
+        f"🚫 Заблокировали бота: <b>{blocked}</b>\n"
+        f"⚠️ Ошибок: <b>{failed}</b>"
+    )
