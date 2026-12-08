@@ -15,6 +15,7 @@ from aiogram.exceptions import (
 from aiogram.filters import BaseFilter, Command
 from aiogram.types import Message
 
+from bot.config import get_settings
 from bot.database.database import Database
 from bot.database.models import User
 from bot.database.queries import (
@@ -95,7 +96,7 @@ HELP_LINES = (
     "• <b>удвоить</b> — удвоить свои ставки\n"
     "• <b>отмена</b> — забрать ставки (только до запуска колеса)\n"
     "• <b>повторить</b> — повторить ставки прошлого раунда\n"
-    "• <b>го</b> / <b>крутить</b> — запустить колесо\n\n"
+    "• <b>го</b> / <b>крутить</b> — запустить колесо (может участник раунда)\n\n"
     "Свой баланс и историю смотрите в <b>профиле</b>."
 )
 
@@ -644,6 +645,7 @@ async def _deliver_result(
 @router.message(TextIn(SPIN_WORDS))
 async def spin(
     message: Message,
+    user: User,
     roulette: RouletteManager,
     economy: EconomyService,
     db: Database,
@@ -660,6 +662,14 @@ async def spin(
     async with lock:
         round_ = roulette.get(chat_id)
         if round_ is None or round_.spinning:
+            return
+        # Раньше «го» мог написать любой участник чата — даже тот, кто не
+        # поставил ни монеты, и тем самым решал за всех, когда крутить.
+        if not round_.user_bets(user.id) and user.id not in get_settings().admin_ids:
+            await message.reply(
+                "🎡 Колесо запускает тот, кто сделал ставку в этом раунде.\n"
+                "Поставьте свою ставку — и запускайте."
+            )
             return
         if not round_.bets:
             await message.reply("В раунде пока нет ставок. Сделайте ставку и запускайте снова.")

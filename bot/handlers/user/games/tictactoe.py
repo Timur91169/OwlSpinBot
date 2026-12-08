@@ -201,6 +201,7 @@ async def accept_game(
     game.player_o = user.id
     game.player_o_name = user.first_name or str(user.id)
     game.turn = "X"
+    game.touch()
 
     if callback.message:
         await callback.message.edit_text(

@@ -33,6 +33,10 @@ class TicTacToeGame:
     turn: str = "X"
     message_id: int | None = None
     created_at: float = field(default_factory=time.monotonic)
+    # Время последнего хода/принятия вызова. Таймаут janitor считает от него,
+    # а не от создания: иначе партия, начатая через 14 минут после вызова,
+    # закрывалась бы через минуту, а не через 15.
+    last_activity: float = field(default_factory=time.monotonic)
 
     @property
     def is_ready(self) -> bool:
@@ -49,6 +53,10 @@ class TicTacToeGame:
             return "O"
         return None
 
+    def touch(self) -> None:
+        """Отмечает активность партии (ход, принятие вызова)."""
+        self.last_activity = time.monotonic()
+
     def make_move(self, index: int, user_id: int) -> bool:
         """Ставит символ игрока. False — ход невозможен."""
         symbol = self.symbol_of(user_id)
@@ -58,6 +66,7 @@ class TicTacToeGame:
             return False
         self.board[index] = symbol
         self.turn = "O" if symbol == "X" else "X"
+        self.touch()
         return True
 
     @property
@@ -97,7 +106,11 @@ class TicTacToeManager:
 
     def cleanup(self, ttl_seconds: float) -> list[TicTacToeGame]:
         now = time.monotonic()
-        stale = [game for game in self._games.values() if now - game.created_at > ttl_seconds]
+        stale = [
+            game
+            for game in self._games.values()
+            if now - game.last_activity > ttl_seconds
+        ]
         for game in stale:
             self._games.pop(game.id, None)
         return stale

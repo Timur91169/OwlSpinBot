@@ -90,18 +90,38 @@ class EconomyService:
     async def set_balance(
         self, user_id: int, amount: int, *, description: str = ""
     ) -> int:
-        """Точно устанавливает баланс. Отрицательные значения запрещены."""
+        """Точно устанавливает баланс. Отрицательные значения запрещены.
+
+        Чтение текущего баланса, запись нового и транзакция делаются в одной
+        транзакции БД: иначе между `get_user` и `change_balance` могла пройти
+        ставка/бонус, и админ записывал бы не то значение, а в историю — не ту
+        разницу.
+        """
         if amount < 0:
             raise EconomyError("Баланс не может быть отрицательным")
-        user = await get_user(self._db, user_id)
-        if user is None:
-            raise UserNotFound(user_id)
-        delta = amount - user.balance
-        if delta == 0:
-            return amount
-        return await self.change_balance(
-            user_id, delta, kind="admin_set", description=description or "Установка баланса"
-        )
+        timestamp = to_db(now())
+        async with self._db.transaction() as connection:
+            cursor = await connection.execute(
+                "SELECT balance FROM users WHERE id = ?", (user_id,)
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row is None:
+                raise UserNotFound(user_id)
+            delta = amount - int(row["balance"])
+            if delta == 0:
+                return amount
+            await connection.execute(
+                "UPDATE users SET balance = ? WHERE id = ?", (amount, user_id)
+            )
+            await connection.execute(
+                """
+                INSERT INTO transactions (user_id, counterparty_id, amount, kind, description, created_at)
+                VALUES (?, NULL, ?, 'admin_set', ?, ?)
+                """,
+                (user_id, delta, description or "Установка баланса", timestamp),
+            )
+        return amount
 
     async def transfer(
         self,

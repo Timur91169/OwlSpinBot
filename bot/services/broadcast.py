@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from bot.utils.text import escape
+
 MAX_BUTTONS = 8
 MAX_CAPTION = 1024
 MAX_TEXT = 4096
@@ -97,17 +99,17 @@ def parse_buttons(raw: str) -> tuple[str, list[tuple[str, str]], str | None]:
             continue
         if "|" not in value:
             return text, [], (
-                f"Кнопка «{value}» без ссылки. "
+                f"Кнопка «{escape(value)}» без ссылки. "
                 "Формат: <code>Текст кнопки | https://ссылка</code>"
             )
         label, url = (part.strip() for part in value.split("|", 1))
         if not label:
             return text, [], "У кнопки нет текста."
         if len(label) > 64:
-            return text, [], f"Текст кнопки «{label[:20]}…» длиннее 64 символов."
+            return text, [], f"Текст кнопки «{escape(label[:20])}…» длиннее 64 символов."
         if not url.lower().startswith(("https://", "http://", "tg://")):
             return text, [], (
-                f"Ссылка «{url}» должна начинаться с https://, http:// или tg://"
+                f"Ссылка «{escape(url)}» должна начинаться с https://, http:// или tg://"
             )
         buttons.append((label, url))
 
@@ -129,6 +131,9 @@ def build_buttons_keyboard(
 
 async def send_content(bot: Bot, chat_id: int, content: BroadcastContent) -> None:
     """Отправляет готовое сообщение: медиа с подписью или обычный текст."""
+    if not content.text and not content.has_media:
+        # Telegram не принимает пустой текст: такую рассылку лучше не начинать.
+        raise ValueError("Пустое сообщение рассылки: нет ни текста, ни медиа")
     markup = build_buttons_keyboard(content.buttons)
     caption = content.text or None
     if content.media_type == "photo" and content.file_id:

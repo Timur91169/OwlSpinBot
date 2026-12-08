@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 from aiogram import Bot, F
 from aiogram.exceptions import (
@@ -65,6 +66,8 @@ ACTION_TITLES = {
     "min_bet": "изменить минимальную ставку",
     "tip": "изменить чаевые за ответ «+»",
     "broadcast": "отправить рассылку",
+    "info": "информация об игроке",
+    "history": "история игрока",
 }
 
 
@@ -77,7 +80,7 @@ async def begin_user_flow(callback: CallbackQuery, state: FSMContext, action: st
     await state.update_data(action=action)
     if callback.message:
         await callback.message.answer(
-            f"🔍 <b>{ACTION_TITLES[action].capitalize()}</b>\n\n"
+            f"🔍 <b>{ACTION_TITLES.get(action, action).capitalize()}</b>\n\n"
             "Отправьте ID игрока или @username:",
             reply_markup=flow_cancel_keyboard(),
         )
@@ -256,6 +259,13 @@ async def flow_broadcast_content(
         if error:
             await message.answer(f"❌ {error}")
             return
+        # Сообщение с одним блоком кнопок и без текста Telegram не примет:
+        # send_message("") вернёт ошибку на каждой отправке.
+        if not content.text:
+            await message.answer(
+                "❌ Текст рассылки пустой — добавьте текст перед строкой с кнопками."
+            )
+            return
 
     if len(content.text) > content.limit:
         kind = "Подпись" if content.has_media else "Текст"
@@ -317,7 +327,8 @@ async def send_broadcast_preview(
 async def flow_cancel(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     if callback.message:
-        await callback.message.edit_text("❌ Действие отменено.")
+        with contextlib.suppress(TelegramAPIError):
+            await callback.message.edit_text("❌ Действие отменено.")
     await callback.answer()
 
 
@@ -333,6 +344,12 @@ async def flow_confirm(
     data = await state.get_data()
     await state.clear()
     admin_id = callback.from_user.id
+    # Рассылка идёт минутами. Telegram считает callback «слишком старым»
+    # примерно через минуту, поэтому отвечаем на него до выполнения действия.
+    is_broadcast = data.get("action") == "broadcast"
+    if is_broadcast:
+        with contextlib.suppress(TelegramAPIError):
+            await callback.answer("Рассылка началась")
     try:
         result = await execute_action(
             data,
@@ -350,8 +367,13 @@ async def flow_confirm(
         result = f"❌ Ошибка выполнения: {escape(str(error))}"
 
     if callback.message:
-        await callback.message.edit_text(result, reply_markup=back_to_menu_keyboard())
-    await callback.answer("Готово")
+        with contextlib.suppress(TelegramAPIError):
+            await callback.message.edit_text(
+                result, reply_markup=back_to_menu_keyboard()
+            )
+    if not is_broadcast:
+        with contextlib.suppress(TelegramAPIError):
+            await callback.answer("Готово")
 
 
 @router.callback_query(F.data == "adm:flow:ok")

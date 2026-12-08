@@ -14,6 +14,7 @@ from bot.database.database import Database
 from bot.database.models import PromoCode
 from bot.database.queries import (
     create_promocode,
+    deactivate_promocode,
     delete_promocode,
     list_promocodes,
     set_promocode_expiry,
@@ -67,7 +68,8 @@ def render_promo_panel(promos: list[PromoCode]) -> str:
         "Фото: <code>/promophoto КОД</code> ответом на картинку.",
         "Срок: <code>/promoexpire КОД 7</code> (дней) или дата.",
         "Снять срок: <code>/promoexpire КОД off</code>.",
-        "Удалить: <code>/delpromo КОД</code>",
+        "Выключить: <code>/stoppromo КОД</code> (история активаций остаётся)",
+        "Удалить: <code>/delpromo КОД</code> (вместе с историей)",
         "Игрок пишет «пром» — видит карточку и кнопку активации.",
     ]
     if promos:
@@ -417,6 +419,26 @@ async def cmd_promoexpire(
 async def cmd_promos(message: Message, db: Database) -> None:
     await message.answer(
         render_promo_panel(await list_promocodes(db)),
+        reply_markup=promo_menu_keyboard(),
+    )
+
+
+@router.message(Command("stoppromo"))
+async def cmd_stoppromo(
+    message: Message, command: CommandObject, db: Database
+) -> None:
+    """Выключает промокод, сохраняя его историю активаций."""
+    code = normalize_code(command.args or "")
+    if code is None:
+        await message.answer("Формат: <code>/stoppromo КОД</code>")
+        return
+    if not await deactivate_promocode(db, code):
+        await message.answer(f"❌ Промокод <code>{escape(code)}</code> не найден.")
+        return
+    await log_admin(db, message.from_user.id, "Выключил промокод", code)
+    await message.answer(
+        f"⛔️ Промокод <code>{escape(code)}</code> выключен.\n"
+        "История активаций сохранена, вернуть код можно повторным включением в БД.",
         reply_markup=promo_menu_keyboard(),
     )
 

@@ -67,22 +67,28 @@ async def create_user(
     balance: int,
 ) -> User:
     timestamp = to_db(now())
-    await db.execute(
-        """
-        INSERT INTO users (id, username, first_name, balance, registered_at, last_seen_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO NOTHING
-        """,
-        (user_id, username, first_name, balance, timestamp, timestamp),
-    )
-    if balance > 0:
-        await add_transaction(
-            db,
-            user_id=user_id,
-            amount=balance,
-            kind="start",
-            description="Стартовый баланс",
+    async with db.transaction() as connection:
+        cursor = await connection.execute(
+            """
+            INSERT INTO users (id, username, first_name, balance, registered_at, last_seen_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
+            """,
+            (user_id, username, first_name, balance, timestamp, timestamp),
         )
+        inserted = cursor.rowcount == 1
+        await cursor.close()
+        # Транзакцию «Стартовый баланс» пишем только при реальной вставке:
+        # при гонке двух апдейтов (или повторном /start) второй INSERT ничего
+        # не вставляет, и бонус не должен попасть в историю дважды.
+        if inserted and balance > 0:
+            await connection.execute(
+                """
+                INSERT INTO transactions (user_id, counterparty_id, amount, kind, description, created_at)
+                VALUES (?, NULL, ?, 'start', 'Стартовый баланс', ?)
+                """,
+                (user_id, balance, timestamp),
+            )
     user = await get_user(db, user_id)
     if user is None:  # pragma: no cover - защита от гонок
         raise RuntimeError(f"Не удалось создать пользователя {user_id}")
@@ -562,11 +568,9 @@ async def claim_promocode(
             return "not_found", None, None
 
         promo = PromoCode.from_row(row)
-        if not promo.active:
-            return "inactive", promo, None
-        if promo.expired:
-            return "expired", promo, None
-
+        # Сначала проверяем личную активацию: иначе игрок, который уже
+        # активировал код (в том числе когда лимит исчерпался и код
+        # выключился), получал бы неверное «код больше недоступен».
         used_cursor = await connection.execute(
             "SELECT 1 FROM promocode_uses WHERE code = ? AND user_id = ?",
             (code, user_id),
@@ -575,6 +579,11 @@ async def claim_promocode(
         await used_cursor.close()
         if already_used is not None:
             return "used", promo, None
+
+        if not promo.active:
+            return "inactive", promo, None
+        if promo.expired:
+            return "expired", promo, None
 
         if not promo.unlimited and promo.uses >= promo.max_uses:
             return "exhausted", promo, None
@@ -592,15 +601,13 @@ async def claim_promocode(
             "UPDATE promocodes SET uses = uses + 1 WHERE code = ?", (code,)
         )
 
-        # Если лимит активаций исчерпан (или код был одноразовым),
-        # промокод удаляется полностью вместе с историей активаций,
-        # чтобы не «зависать» в списке и не требовать ручного /delpromo.
+        # Лимит активаций исчерпан — код выключается, но остаётся в базе
+        # вместе с историей активаций. Удалять его нельзя: игрок должен
+        # видеть «вы уже активировали», а админ — историю. Если нужно убрать
+        # код совсем, для этого есть /delpromo.
         if not promo.unlimited and promo.uses + 1 >= promo.max_uses:
             await connection.execute(
-                "DELETE FROM promocode_uses WHERE code = ?", (code,)
-            )
-            await connection.execute(
-                "DELETE FROM promocodes WHERE code = ?", (code,)
+                "UPDATE promocodes SET active = 0 WHERE code = ?", (code,)
             )
 
         updated = await connection.execute(

@@ -8,16 +8,22 @@ from aiogram.types import Message
 from bot.database.database import Database
 from bot.database.models import User
 from bot.database.queries import add_admin_log, get_user, get_user_by_username
-from bot.utils.filters import IsAdmin
+from bot.utils.filters import IsAdmin, IsPrivateChat
 from bot.utils.text import coins, escape
 from bot.utils.time import format_dt
 from bot.utils.validators import parse_user_target
 
 
 def admin_router(name: str) -> Router:
-    """Роутер, доступный только администраторам."""
+    """Роутер, доступный только администраторам в личке с ботом.
+
+    В группах админ-панель не работает: иначе карточки игроков, балансы и
+    журнал действий видит весь чат, а кнопки панели может нажимать любой
+    участник (фильтр `IsAdmin` проверяет нажавшего, но сообщения панели
+    всё равно уходят в группу).
+    """
     router = Router(name=name)
-    router.message.filter(IsAdmin())
+    router.message.filter(IsAdmin(), IsPrivateChat())
     router.callback_query.filter(IsAdmin())
     return router
 

@@ -96,14 +96,19 @@ def build_dispatcher(
     return dp
 
 
-async def _heartbeat(bot: Bot, interval: int, path: Path) -> None:
+async def _heartbeat(
+    bot: Bot, interval: int, path: Path, stall_checks: int = 3
+) -> None:
     """Пишет в лог и в файл, что бот жив, и раз в 10 тактов проверяет Telegram.
 
-    Сам heartbeat не спасает от убийства процесса — он нужен, чтобы супервизор
-    (scripts/keep_alive.sh / Docker) отличал живой бот от зависшего.
+    Файл heartbeat нужен супервизору (Docker healthcheck / keep_alive.sh),
+    чтобы отличать живой бот от зависшего. Если Telegram не отвечает
+    `stall_checks` проверок подряд, задача завершается: `main()` увидит это
+    и перезапустит процесс (`run_forever`), а не будет висеть без updates.
     """
     started = time.monotonic()
     ticks = 0
+    failures = 0
     while True:
         await asyncio.sleep(interval)
         ticks += 1
@@ -115,10 +120,25 @@ async def _heartbeat(bot: Bot, interval: int, path: Path) -> None:
             try:
                 await asyncio.wait_for(bot.get_me(), timeout=20)
             except Exception as exc:  # noqa: BLE001 — нужен любой сбой сети
+                failures += 1
                 logger.warning(
-                    "💓 аптайм %s с, Telegram не ответил: %s", uptime, exc
+                    "💓 аптайм %s с, Telegram не ответил (%s/%s): %s",
+                    uptime,
+                    failures,
+                    stall_checks,
+                    exc,
                 )
+                if failures >= stall_checks:
+                    logger.error(
+                        "💓 Telegram недоступен %s проверок подряд — "
+                        "перезапускаю процесс",
+                        failures,
+                    )
+                    return
                 continue
+            if failures:
+                logger.info("💓 Telegram снова на связи после %s сбоев", failures)
+            failures = 0
             logger.info("💓 бот жив: аптайм %s с, Telegram на связи", uptime)
         else:
             logger.info("💓 бот жив: аптайм %s с", uptime)
@@ -192,19 +212,41 @@ async def main() -> None:
         )
     )
 
+    polling_task: asyncio.Task[None] | None = None
     try:
         with contextlib.suppress(Exception):
             await bot.set_my_commands(list(COMMANDS))
         me = await bot.get_me()
         logger.info("Бот запущен: @%s", me.username)
         await _notify_startup(bot, settings, me.username)
-        await dp.start_polling(
-            bot,
-            allowed_updates=dp.resolve_used_update_types(),
-            polling_timeout=30,
-            close_bot_session=False,
+        polling_task = asyncio.create_task(
+            dp.start_polling(
+                bot,
+                allowed_updates=dp.resolve_used_update_types(),
+                polling_timeout=30,
+                close_bot_session=False,
+            )
         )
+        # Ждём первого из двух событий: polling завершился (штатно по сигналу
+        # или с ошибкой) либо heartbeat-сторож решил, что Telegram недоступен.
+        # Во втором случае run_forever перезапустит процесс через 10 секунд.
+        done, _ = await asyncio.wait(
+            {polling_task, heartbeat_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if polling_task in done and not polling_task.cancelled():
+            error = polling_task.exception()
+            if error is not None:
+                raise error
+        if heartbeat_task in done and not heartbeat_task.cancelled():
+            error = heartbeat_task.exception()
+            if error is not None:
+                raise error
+            raise RuntimeError("heartbeat: Telegram недоступен, нужен перезапуск")
     finally:
+        if polling_task is not None and not polling_task.done():
+            polling_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await polling_task
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await heartbeat_task
@@ -220,16 +262,28 @@ async def main() -> None:
 
 
 def run_forever() -> None:
-    """Держит бота живым без внешнего супервизора: падение — перезапуск."""
+    """Держит бота живым без внешнего супервизора: падение — перезапуск.
+
+    Пауза растёт вдвое после каждого быстрого падения (10 → 20 → … → 300 с),
+    чтобы при ошибке в конфиге или токене не забивать логи и Telegram
+    десятком перезапусков в минуту. Если процесс работал долго, пауза
+    сбрасывается: разовый сетевой сбой не должен вызывать долгий простой.
+    """
+    delay = 10.0
+    max_delay = 300.0
     while True:
+        started = time.monotonic()
         try:
             asyncio.run(main())
         except (KeyboardInterrupt, SystemExit):
             logger.info("Завершение по сигналу")
             return
         except Exception:
-            logger.exception("Бот упал, перезапуск через 10 секунд")
-            time.sleep(10)
+            if time.monotonic() - started > max_delay:
+                delay = 10.0
+            logger.exception("Бот упал, перезапуск через %.0f секунд", delay)
+            time.sleep(delay)
+            delay = min(delay * 2, max_delay)
             continue
         return
 

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram import BaseMiddleware
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
 from bot.config import Settings
@@ -42,9 +44,10 @@ class ThrottlingMiddleware(BaseMiddleware):
             window.popleft()
 
         if len(window) >= self._rate:
-            if now - self._warned.get(user.id, 0.0) > self._period * 3:
+            warned_recently = now - self._warned.get(user.id, 0.0) <= self._period * 3
+            if not warned_recently:
                 self._warned[user.id] = now
-                await self._warn(event)
+            await self._warn(event, alert=not warned_recently)
             return None
 
         window.append(now)
@@ -59,8 +62,17 @@ class ThrottlingMiddleware(BaseMiddleware):
             self._hits.pop(uid, None)
 
     @staticmethod
-    async def _warn(event: TelegramObject) -> None:
+    async def _warn(event: TelegramObject, *, alert: bool = True) -> None:
+        """Сообщает об антифлуде.
+
+        На callback отвечаем всегда — иначе у игрока навсегда остаются
+        «крутящиеся часики» на кнопке. Текст показываем не чаще раза в
+        3 периода, чтобы не спамить.
+        """
         if isinstance(event, Message):
-            await event.reply("⏳ Не так быстро! Подождите пару секунд.")
+            if alert:
+                with contextlib.suppress(TelegramAPIError):
+                    await event.reply("⏳ Не так быстро! Подождите пару секунд.")
         elif isinstance(event, CallbackQuery):
-            await event.answer("⏳ Не так быстро", show_alert=False)
+            with contextlib.suppress(TelegramAPIError):
+                await event.answer("⏳ Не так быстро" if alert else None)
