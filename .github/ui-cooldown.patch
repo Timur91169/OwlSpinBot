@@ -1,0 +1,471 @@
+--- a/bot/handlers/user/games/roulette.py
++++ b/bot/handlers/user/games/roulette.py
+@@ -5,6 +5,7 @@
+ import asyncio
+ import contextlib
+ import logging
++import math
+ import random
+ import re
+ import time
+@@ -78,35 +79,96 @@
+ # карточку, чтобы каждый раунд не превращал чат в стену текста.
+ _RULES_SEEN: set[int] = set()
+ 
++# Ответы на действия живут 5 секунд и удаляются сами, чтобы чат не засорялся.
++EPHEMERAL_TTL = 5.0
++# Антиспам: между действиями одного игрока в одном чате — пауза 5 секунд.
++ACTION_COOLDOWN = 5.0
++
++# (чат, игрок) → время последнего действия.
++_LAST_ACTION: dict[tuple[int, int], float] = {}
++_DELETE_TASKS: set[asyncio.Task] = set()
++
++
++def _cooldown_left(chat_id: int, user_id: int) -> float | None:
++    """Сколько секунд ещё ждать. None — можно действовать."""
++    last = _LAST_ACTION.get((chat_id, user_id))
++    if last is None:
++        return None
++    left = ACTION_COOLDOWN - (time.monotonic() - last)
++    return left if left > 0 else None
++
++
++def _mark_action(chat_id: int, user_id: int) -> None:
++    timestamp = time.monotonic()
++    _LAST_ACTION[(chat_id, user_id)] = timestamp
++    if len(_LAST_ACTION) > 50_000:
++        for key, seen_at in list(_LAST_ACTION.items()):
++            if timestamp - seen_at > ACTION_COOLDOWN * 4:
++                _LAST_ACTION.pop(key, None)
++
++
++def _schedule_delete(sent: Message, delay: float | None = None) -> None:
++    """Удаляет сообщение бота через delay секунд (ошибки — в лог)."""
++    if delay is None:
++        delay = EPHEMERAL_TTL
++
++    async def job() -> None:
++        await asyncio.sleep(delay)
++        with contextlib.suppress(TelegramAPIError):
++            await sent.delete()
++
++    task = asyncio.create_task(job())
++    _DELETE_TASKS.add(task)
++    task.add_done_callback(_DELETE_TASKS.discard)
++
++
++async def _send_temp(
++    message: Message,
++    text: str,
++    markup: InlineKeyboardMarkup | None = None,
++    *,
++    reply: bool = False,
++) -> Message | None:
++    """Отправляет ответ и удаляет его через 5 секунд.
++
++    Сообщения с кнопками не удаляем: ими ещё нужно пользоваться.
++    """
++    try:
++        sent = (
++            await message.reply(text, reply_markup=markup)
++            if reply
++            else await message.answer(text, reply_markup=markup)
++        )
++    except TelegramAPIError:
++        logger.exception("Не удалось ответить в чат %s", message.chat.id)
++        return None
++    if markup is None:
++        _schedule_delete(sent)
++    return sent
++
++
++async def _cooldown_reply(message: Message, user: User) -> bool:
++    """True — действие заблокировано паузой, игроку уже сказали подождать."""
++    left = _cooldown_left(message.chat.id, user.id)
++    if left is None:
++        _mark_action(message.chat.id, user.id)
++        return False
++    await _send_temp(
++        message,
++        f"⏳ Не так быстро — подождите <b>{math.ceil(left)}</b> с.",
++        reply=True,
++    )
++    return True
++
+ HELP_LINES = (
+-    "🎡 <b>Рулетка</b>\n"
+-    "Колесо с числами от 0 до 12. Ставки пишутся сообщением в чат, пока\n"
+-    "раунд открыт; выигрыш начисляется сразу после остановки колеса.\n\n"
+-    "<b>1. Как сыграть</b>\n"
+-    "1) <b>рулетка</b> — открыть раунд\n"
+-    "2) ставка, например <code>100 к</code>\n"
+-    "3) <b>го</b> — запустить колесо\n\n"
+-    "<b>2. Ставки и выплаты</b>\n"
+-    "• <code>100 к</code> или <code>100 на красное</code> — красное, ×2\n"
+-    "• <code>100 ч</code> или <code>100 на чёрное</code> — чёрное, ×2\n"
+-    "• <code>100з</code> или <code>100 0</code> — зеро, ×13\n"
+-    "• <code>100 7</code> или <code>100 на 7</code> — одно число, ×12\n"
+-    "• <code>100 3-8</code> — диапазон, выплата 13 ÷ число чисел внутри\n"
+-    "• <code>ва-банк к</code> — вся сумма на исход (без исхода — красное)\n\n"
+-    "<b>3. Диапазоны — просто</b>\n"
+-    "Диапазон — это коридор, но его края не играют.\n"
+-    "• <code>3-8</code> — выигрывают 4, 5, 6, 7 (тройка и восьмёрка — мимо)\n"
+-    "• <code>1-12</code> — выигрывают 2, 3, …, 11 — всего 10 чисел\n"
+-    "• чем уже коридор, тем больше выплата: <code>4-6</code> — только 5, ×13\n"
+-    "• внутри должен быть хотя бы одно число, поэтому <code>1-2</code>\n"
+-    "  не принимается (а <code>5-5</code> — это просто число 5)\n\n"
+-    "<b>4. Управление раундом</b>\n"
+-    "• <b>ставки</b> — список всех ставок раунда\n"
+-    "• <b>удвоить</b> — удвоить свои ставки\n"
+-    "• <b>отмена</b> — забрать ставки (только до запуска колеса)\n"
+-    "• <b>повторить</b> — повторить ставки прошлого раунда\n"
+-    "• <b>го</b> / <b>крутить</b> — запустить колесо (может участник раунда)\n\n"
+-    "Свой баланс и историю смотрите в <b>профиле</b>."
++    "🎡 <b>Рулетка</b> — ставки пишутся, пока раунд открыт.\n\n"
++    "<code>100 к</code> — красное ×2 · <code>100 ч</code> — чёрное ×2\n"
++    "<code>100 з</code> — зеро ×13 · <code>100 7</code> — число ×12\n"
++    "<code>100 3-8</code> — диапазон (края не играют)\n"
++    "<code>ва-банк к</code> — всё на исход\n\n"
++    "<b>рулетка</b> — открыть · <b>го</b> — крутить · <b>ставки</b> — список\n"
++    "<b>отмена</b> — снять · <b>повторить</b> — прошлые · <b>удвоить</b> — ×2\n\n"
++    "В личке всё то же — кнопками."
+ )
+ 
+ 
+@@ -293,17 +355,17 @@
+     lines = [
+         "🎡 <b>Раунд открыт!</b>",
+         "",
+-        "Ставка — сообщением: <code>100 к</code>, <code>100 ч</code>, "
+-        "<code>100 з</code>, <code>100 7</code>.",
+-        "Запуск — <b>го</b> · ставки — <b>ставки</b> · отмена — <b>отмена</b>.",
++        "Ставка: <code>100 к</code> · <code>100 ч</code> · <code>100 з</code> · "
++        "<code>100 7</code>",
++        "Крутить — <b>го</b> · ставки — <b>ставки</b> · снять — <b>отмена</b>.",
+     ]
+     if private:
+-        lines.append("Или жмите кнопки ниже — без набора текста.")
++        lines.append("Или кнопками ниже — без набора текста.")
+     lines.extend(
+         [
+             "",
+-            f"Мин. ставка: {fmt_amount(min_bet)} 🪙 · без максимума",
+-            f"💰 Баланс: <b>{coins(balance)}</b>",
++            f"Мин. ставка: {fmt_amount(min_bet)} 🪙 · "
++            f"баланс: <b>{coins(balance)}</b>",
+         ]
+     )
+     return "\n".join(lines)
+@@ -520,9 +582,13 @@
+     roulette: RouletteManager,
+     economy: EconomyService,
+     settings_service: SettingsService,
++    *,
++    skip_cooldown: bool = False,
+ ) -> None:
+     if roulette.get(message.chat.id) is None:
+         return
++    if not skip_cooldown and await _cooldown_reply(message, user):
++        return
+     ok, text, markup = await _apply_bet(
+         chat_id=message.chat.id,
+         user=user,
+@@ -533,7 +599,7 @@
+         in_private=message.chat.type == "private",
+     )
+     if text:
+-        await message.reply(text, reply_markup=markup)
++        await _send_temp(message, text, markup, reply=True)
+ 
+ 
+ @router.message(TextIn(BETS_WORDS))
+@@ -547,13 +613,20 @@
+             ),
+         )
+         return
+-    await message.reply(_render_user_bets(round_))
++    await _send_temp(message, _render_user_bets(round_), reply=True)
+ 
+ 
+ @router.message(TextIn(CANCEL_WORDS))
+ async def cancel_bets(
+-    message: Message, user: User, roulette: RouletteManager, economy: EconomyService
++    message: Message,
++    user: User,
++    roulette: RouletteManager,
++    economy: EconomyService,
++    *,
++    skip_cooldown: bool = False,
+ ) -> None:
++    if not skip_cooldown and await _cooldown_reply(message, user):
++        return
+     round_ = roulette.get(message.chat.id)
+     if round_ is None:
+         await message.reply(
+@@ -564,11 +637,13 @@
+         )
+         return
+     if round_.spinning:
+-        await message.reply("🎡 Колесо уже крутится — отменить ставки нельзя.")
++        await _send_temp(
++            message, "🎡 Колесо крутится — отменить ставки нельзя.", reply=True
++        )
+         return
+     bets = round_.remove_user(user.id)
+     if not bets:
+-        await message.reply("У вас нет ставок в этом раунде.")
++        await _send_temp(message, "У вас нет ставок в этом раунде.", reply=True)
+         return
+ 
+     refund = sum(bet.amount for bet in bets)
+@@ -580,9 +655,11 @@
+         logger.exception("Не удалось вернуть ставки %s", user.id)
+         balance = user.balance
+ 
+-    await message.reply(
++    await _send_temp(
++        message,
+         f"↩️ Ставки отменены. Возвращено <b>{fmt_amount(refund)}</b> 🪙\n"
+-        f"💰 Баланс: <b>{coins(balance)}</b>"
++        f"💰 Баланс: <b>{coins(balance)}</b>",
++        reply=True,
+     )
+ 
+ 
+@@ -593,7 +670,11 @@
+     roulette: RouletteManager,
+     economy: EconomyService,
+     settings_service: SettingsService,
++    *,
++    skip_cooldown: bool = False,
+ ) -> None:
++    if not skip_cooldown and await _cooldown_reply(message, user):
++        return
+     private = message.chat.type == "private"
+     round_ = roulette.get(message.chat.id)
+     if round_ is None:
+@@ -602,15 +683,17 @@
+         )
+         return
+     if round_.spinning:
+-        await message.reply("🎡 Колесо уже крутится — удвоить ставки нельзя.")
++        await _send_temp(
++            message, "🎡 Колесо крутится — удвоить ставки нельзя.", reply=True
++        )
+         return
+     if not settings_service.game_enabled(KEY_ROULETTE):
+-        await message.reply("⛔️ Рулетка отключена.")
++        await _send_temp(message, "⛔️ Рулетка отключена.", reply=True)
+         return
+ 
+     bets = round_.user_bets(user.id)
+     if not bets:
+-        await message.reply("Сначала сделайте ставку.")
++        await _send_temp(message, "Сначала сделайте ставку.", reply=True)
+         return
+ 
+     total = sum(bet.amount for bet in bets)
+@@ -642,15 +725,17 @@
+ 
+     if roulette.get(message.chat.id) is not round_ or round_.spinning:
+         await _refund(economy, user.id, total, "Рулетка: удвоение возвращено (раунд закрыт)")
+-        await message.reply("↩️ Раунд уже закрыт — монеты возвращены.")
++        await _send_temp(message, "↩️ Раунд уже закрыт — монеты возвращены.", reply=True)
+         return
+ 
+     round_.bets[user.id] = bets + [
+         Bet.from_spec(bet.user_id, bet.name, bet.spec) for bet in bets
+     ]
+-    await message.reply(
++    await _send_temp(
++        message,
+         f"✖️2 Ставки удвоены на <b>{fmt_amount(total)}</b> 🪙\n"
+-        f"💰 Баланс: <b>{coins(balance)}</b>"
++        f"💰 Баланс: <b>{coins(balance)}</b>",
++        reply=True,
+     )
+ 
+ 
+@@ -662,21 +747,29 @@
+     economy: EconomyService,
+     settings_service: SettingsService,
+     db: Database,
++    *,
++    skip_cooldown: bool = False,
+ ) -> None:
++    if not skip_cooldown and await _cooldown_reply(message, user):
++        return
+     if not settings_service.game_enabled(KEY_ROULETTE):
+-        await message.reply("⛔️ Рулетка отключена.")
++        await _send_temp(message, "⛔️ Рулетка отключена.", reply=True)
+         return
+ 
+     round_ = roulette.get(message.chat.id)
+     if round_ is not None and round_.spinning:
+-        await message.reply("🎡 Колесо уже крутится — дождитесь результата.")
++        await _send_temp(
++            message, "🎡 Колесо крутится — дождитесь результата.", reply=True
++        )
+         return
+ 
+     previous = roulette.last_bets(message.chat.id, user.id)
+     if not previous:
+         previous = await _load_last_bets(db, roulette, message.chat.id, user.id)
+     if not previous:
+-        await message.reply("Нет ставок из прошлого раунда для повтора.")
++        await _send_temp(
++            message, "Нет ставок из прошлого раунда для повтора.", reply=True
++        )
+         return
+ 
+     # Раунд сам не открывается: если его нет, «повторить» создаёт раунд
+@@ -715,7 +808,7 @@
+ 
+     if roulette.get(message.chat.id) is not round_ or round_.spinning:
+         await _refund(economy, user.id, total, "Рулетка: повтор возвращён (раунд закрыт)")
+-        await message.reply("↩️ Раунд уже закрыт — монеты возвращены.")
++        await _send_temp(message, "↩️ Раунд уже закрыт — монеты возвращены.", reply=True)
+         return
+ 
+     for bet in previous:
+@@ -725,7 +818,7 @@
+     if opened:
+         lines.append("🎡 Раунд открыт — запускайте колесо командой <b>го</b>.")
+     lines.append(f"💰 Баланс: <b>{coins(balance)}</b>")
+-    await message.reply("\n".join(lines))
++    await _send_temp(message, "\n".join(lines), reply=True)
+ 
+ 
+ async def _remember_round_bets(
+@@ -850,8 +943,12 @@
+     economy: EconomyService,
+     db: Database,
+     settings_service: SettingsService,
++    *,
++    skip_cooldown: bool = False,
+ ) -> None:
+     chat_id = message.chat.id
++    if not skip_cooldown and await _cooldown_reply(message, user):
++        return
+     if roulette.get(chat_id) is None:
+         await message.reply(
+             _ROUND_CLOSED_TEXT,
+@@ -872,13 +969,19 @@
+         # Раньше «го» мог написать любой участник чата — даже тот, кто не
+         # поставил ни монеты, и тем самым решал за всех, когда крутить.
+         if not round_.user_bets(user.id) and user.id not in get_settings().admin_ids:
+-            await message.reply(
++            await _send_temp(
++                message,
+                 "🎡 Колесо запускает тот, кто сделал ставку в этом раунде.\n"
+-                "Поставьте свою ставку — и запускайте."
++                "Поставьте свою ставку — и запускайте.",
++                reply=True,
+             )
+             return
+         if not round_.bets:
+-            await message.reply("В раунде пока нет ставок. Сделайте ставку и запускайте снова.")
++            await _send_temp(
++                message,
++                "В раунде пока нет ставок. Сделайте ставку и запускайте снова.",
++                reply=True,
++            )
+             return
+ 
+         # Игру могли выключить в админке уже после ставок: не крутим колесо,
+@@ -886,8 +989,10 @@
+         if not settings_service.game_enabled(KEY_ROULETTE):
+             roulette.finish(chat_id)
+             await _refund_round(economy, round_, "Рулетка: игра отключена, ставка возвращена")
+-            await message.reply(
+-                "⛔️ Рулетка отключена администратором — все ставки возвращены."
++            await _send_temp(
++                message,
++                "⛔️ Рулетка отключена администратором — все ставки возвращены.",
++                reply=True,
+             )
+             return
+ 
+@@ -1016,13 +1121,24 @@
+     if action == "help":
+         await cb_rules(callback)
+         return
++
++    # Антиспам: между нажатиями кнопок — пауза 5 секунд.
++    left = _cooldown_left(chat_id, user.id)
++    if left is not None:
++        await callback.answer(
++            f"⏳ Подождите {math.ceil(left)} с", show_alert=True
++        )
++        return
++    _mark_action(chat_id, user.id)
+     if action == "open":
+         await callback.answer()
+         await open_round(message, user, roulette, settings_service)
+         return
+     if action == "spin":
+         await callback.answer("🎡 Крутим!")
+-        await spin(message, user, roulette, economy, db, settings_service)
++        await spin(
++            message, user, roulette, economy, db, settings_service, skip_cooldown=True
++        )
+         fresh = await get_user(db, user.id) or user
+         await _show_panel(message, fresh, roulette, settings_service)
+         return
+@@ -1032,23 +1148,27 @@
+             await callback.answer("Раунд не открыт", show_alert=True)
+             return
+         await callback.answer()
+-        await message.answer(_render_user_bets(round_))
++        await _send_temp(message, _render_user_bets(round_))
+         return
+     if action == "cancel":
+         await callback.answer("↩️ Отменяю")
+-        await cancel_bets(message, user, roulette, economy)
++        await cancel_bets(message, user, roulette, economy, skip_cooldown=True)
+         fresh = await get_user(db, user.id) or user
+         await _show_panel(message, fresh, roulette, settings_service)
+         return
+     if action == "x2":
+         await callback.answer("✖️ Удваиваю")
+-        await double_bets(message, user, roulette, economy, settings_service)
++        await double_bets(
++            message, user, roulette, economy, settings_service, skip_cooldown=True
++        )
+         fresh = await get_user(db, user.id) or user
+         await _show_panel(message, fresh, roulette, settings_service)
+         return
+     if action == "repeat":
+         await callback.answer("🔁 Повторяю")
+-        await repeat_bets(message, user, roulette, economy, settings_service, db)
++        await repeat_bets(
++            message, user, roulette, economy, settings_service, db, skip_cooldown=True
++        )
+         fresh = await get_user(db, user.id) or user
+         await _show_panel(message, fresh, roulette, settings_service)
+         return
+@@ -1091,6 +1211,8 @@
+         if text and markup is not None:
+             with contextlib.suppress(TelegramAPIError):
+                 await message.answer(text, reply_markup=markup)
++        elif text:
++            await _send_temp(message, text)
+         return
+ 
+     await callback.answer()
+--- a/bot/keyboards/games.py
++++ b/bot/keyboards/games.py
+@@ -23,10 +23,10 @@
+             text=f"{fmt_amount(amount)} 🟢", callback_data=f"rl:b:zero:{amount}"
+         )
+     builder.button(text="✖️ Удвоить", callback_data="rl:x2")
+-    builder.button(text="↩️ Отмена", callback_data="rl:cancel")
++    builder.button(text="🔁 Повторить", callback_data="rl:repeat")
+     builder.button(text="🎡 КРУТИТЬ", callback_data="rl:spin")
++    builder.button(text="↩️ Отмена", callback_data="rl:cancel")
+     builder.button(text="🎟 Ставки", callback_data="rl:bets")
+-    builder.button(text="🔁 Повторить", callback_data="rl:repeat")
+     builder.button(text="❓ Правила", callback_data="rl:help")
+     builder.adjust(3, 3, 2, 1, 3)
+     return builder.as_markup()
