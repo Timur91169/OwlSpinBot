@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from datetime import timedelta
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
@@ -24,13 +23,13 @@ from bot.services.economy import EconomyService, InsufficientFunds
 from bot.services.notify import notify_user
 from bot.services.settings import SettingsService
 from bot.utils.filters import TextIn
+from bot.utils.hints import BONUS_COOLDOWN
 from bot.utils.text import coins, escape, fmt_amount, plural, tx_label
 from bot.utils.time import format_dt, humanize_delta, now
 from bot.utils.validators import parse_positive_int
 
 router = Router(name="user:balance")
 
-BONUS_COOLDOWN = timedelta(hours=24)
 DEFAULT_TIP = 100
 
 # «+», «+100», «+ 100» ответом на сообщение игрока.

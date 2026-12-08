@@ -17,6 +17,7 @@ from bot.keyboards.games import ttt_board_keyboard, ttt_challenge_keyboard
 from bot.services.economy import EconomyService, InsufficientFunds
 from bot.services.settings import KEY_TICTACTOE, SettingsService
 from bot.services.tictactoe import TicTacToeGame, TicTacToeManager
+from bot.utils.hints import funds_hint
 from bot.utils.text import coins, fmt_amount, mention
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,26 @@ router = Router(name="user:tictactoe")
 
 _STAKE_RE = re.compile(r"^\d{1,19}$")
 _SYMBOL = {"X": "❌", "O": "⭕️"}
+
+
+async def _answer_funds(
+    callback: CallbackQuery,
+    user: User,
+    required: int,
+    settings_service: SettingsService,
+) -> None:
+    """Короткий алерт на кнопке + подробная подсказка сообщением."""
+    text, markup = funds_hint(
+        balance=user.balance,
+        required=required,
+        last_bonus_at=user.last_bonus_at,
+        daily_bonus=settings_service.daily_bonus,
+        in_private=False,
+    )
+    await callback.answer("Недостаточно монет на ставку", show_alert=True)
+    if callback.message:
+        with contextlib.suppress(Exception):
+            await callback.message.answer(text, reply_markup=markup)
 
 
 class TicTacToeIntent(BaseFilter):
@@ -87,7 +108,14 @@ async def create_game(
         )
         return
     if user.balance < stake:
-        await message.reply(f"❌ Недостаточно монет. Баланс: <b>{coins(user.balance)}</b>")
+        text, markup = funds_hint(
+            balance=user.balance,
+            required=stake,
+            last_bonus_at=user.last_bonus_at,
+            daily_bonus=settings_service.daily_bonus,
+            in_private=False,
+        )
+        await message.reply(text, reply_markup=markup)
         return
 
     try:
@@ -97,8 +125,15 @@ async def create_game(
             kind="bet",
             description=f"Крестики-нолики: ставка {stake}",
         )
-    except InsufficientFunds:
-        await message.reply("❌ Недостаточно монет.")
+    except InsufficientFunds as exc:
+        text, markup = funds_hint(
+            balance=exc.balance,
+            required=exc.required,
+            last_bonus_at=user.last_bonus_at,
+            daily_bonus=settings_service.daily_bonus,
+            in_private=False,
+        )
+        await message.reply(text, reply_markup=markup)
         return
 
     game: TicTacToeGame | None = None
@@ -171,7 +206,7 @@ async def accept_game(
         return
 
     if user.balance < game.stake:
-        await callback.answer("Недостаточно монет на ставку", show_alert=True)
+        await _answer_funds(callback, user, game.stake, settings_service)
         return
 
     try:
@@ -181,8 +216,8 @@ async def accept_game(
             kind="bet",
             description=f"Крестики-нолики: ставка {game.stake}",
         )
-    except InsufficientFunds:
-        await callback.answer("Недостаточно монет на ставку", show_alert=True)
+    except InsufficientFunds as exc:
+        await _answer_funds(callback, user, exc.required, settings_service)
         return
 
     # Пока шло списание, партию мог забрать janitor или её уже принял другой

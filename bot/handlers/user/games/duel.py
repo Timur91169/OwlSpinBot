@@ -18,6 +18,7 @@ from bot.keyboards.games import duel_keyboard
 from bot.services.duel import DUEL_FLAVOR, Duel, DuelManager
 from bot.services.economy import EconomyService, InsufficientFunds
 from bot.services.settings import KEY_DUEL, SettingsService
+from bot.utils.hints import funds_hint
 from bot.utils.text import coins, fmt_amount, mention
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,26 @@ logger = logging.getLogger(__name__)
 router = Router(name="user:duel")
 
 _STAKE_RE = re.compile(r"^\d{1,19}$")
+
+
+async def _answer_funds(
+    callback: CallbackQuery,
+    user: User,
+    required: int,
+    settings_service: SettingsService,
+) -> None:
+    """Короткий алерт на кнопке + подробная подсказка сообщением."""
+    text, markup = funds_hint(
+        balance=user.balance,
+        required=required,
+        last_bonus_at=user.last_bonus_at,
+        daily_bonus=settings_service.daily_bonus,
+        in_private=False,
+    )
+    await callback.answer("Недостаточно монет на ставку", show_alert=True)
+    if callback.message:
+        with contextlib.suppress(Exception):
+            await callback.message.answer(text, reply_markup=markup)
 
 
 class DuelIntent(BaseFilter):
@@ -70,15 +91,29 @@ async def create_duel(
         )
         return
     if user.balance < stake:
-        await message.reply(f"❌ Недостаточно монет. Баланс: <b>{coins(user.balance)}</b>")
+        text, markup = funds_hint(
+            balance=user.balance,
+            required=stake,
+            last_bonus_at=user.last_bonus_at,
+            daily_bonus=settings_service.daily_bonus,
+            in_private=False,
+        )
+        await message.reply(text, reply_markup=markup)
         return
 
     try:
         await economy.change_balance(
             user.id, -stake, kind="bet", description=f"Дуэль: ставка {stake}"
         )
-    except InsufficientFunds:
-        await message.reply("❌ Недостаточно монет.")
+    except InsufficientFunds as exc:
+        text, markup = funds_hint(
+            balance=exc.balance,
+            required=exc.required,
+            last_bonus_at=user.last_bonus_at,
+            daily_bonus=settings_service.daily_bonus,
+            in_private=False,
+        )
+        await message.reply(text, reply_markup=markup)
         return
 
     duel: Duel | None = None
@@ -146,7 +181,7 @@ async def accept_duel(
         return
 
     if user.balance < duel.stake:
-        await callback.answer("Недостаточно монет на ставку", show_alert=True)
+        await _answer_funds(callback, user, duel.stake, settings_service)
         return
 
     try:
@@ -156,8 +191,8 @@ async def accept_duel(
             kind="bet",
             description=f"Дуэль: ставка {duel.stake}",
         )
-    except InsufficientFunds:
-        await callback.answer("Недостаточно монет на ставку", show_alert=True)
+    except InsufficientFunds as exc:
+        await _answer_funds(callback, user, exc.required, settings_service)
         return
 
     # Убираем вызов из менеджера ровно один раз: если его уже забрал janitor
