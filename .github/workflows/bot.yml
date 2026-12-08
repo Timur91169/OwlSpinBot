@@ -58,16 +58,8 @@ jobs:
         # видно в логе шага, а бот сообщит о проблеме при старте.
         run: |
           if [ -f data/bot.db ]; then
-            python - <<'PY'
-            import sqlite3
-            try:
-                connection = sqlite3.connect("data/bot.db")
-                row = connection.execute("PRAGMA quick_check").fetchone()
-                print("SQLite quick_check:", row[0] if row else "нет ответа")
-                connection.close()
-            except sqlite3.DatabaseError as error:
-                print(f"ВНИМАНИЕ: база не читается: {error}")
-            PY
+            python -c 'import sqlite3; c = sqlite3.connect("data/bot.db"); print("SQLite quick_check:", c.execute("PRAGMA quick_check").fetchone()[0]); c.close()' \
+              || echo "ВНИМАНИЕ: база не читается — бот создаст новую при старте"
           else
             echo "Базы нет — создастся при первом запуске"
           fi
