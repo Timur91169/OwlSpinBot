@@ -81,20 +81,27 @@ _RULES_SEEN: set[int] = set()
 
 # Ответы на действия живут 5 секунд и удаляются сами, чтобы чат не засорялся.
 EPHEMERAL_TTL = 5.0
-# Антиспам: между действиями одного игрока в одном чате — пауза 5 секунд.
-ACTION_COOLDOWN = 5.0
+# Антиспам: по умолчанию между действиями одного игрока в чате — пауза
+# 5 секунд. Значение меняется в админке (0 — пауза выключена).
+DEFAULT_ACTION_COOLDOWN = 5.0
+# Через сколько секунд запись о действии можно выбросить из памяти.
+_ACTION_TTL = 60.0
 
 # (чат, игрок) → время последнего действия.
 _LAST_ACTION: dict[tuple[int, int], float] = {}
 _DELETE_TASKS: set[asyncio.Task] = set()
 
 
-def _cooldown_left(chat_id: int, user_id: int) -> float | None:
+def _cooldown_left(
+    chat_id: int, user_id: int, cooldown: float = DEFAULT_ACTION_COOLDOWN
+) -> float | None:
     """Сколько секунд ещё ждать. None — можно действовать."""
+    if cooldown <= 0:
+        return None
     last = _LAST_ACTION.get((chat_id, user_id))
     if last is None:
         return None
-    left = ACTION_COOLDOWN - (time.monotonic() - last)
+    left = cooldown - (time.monotonic() - last)
     return left if left > 0 else None
 
 
@@ -103,7 +110,7 @@ def _mark_action(chat_id: int, user_id: int) -> None:
     _LAST_ACTION[(chat_id, user_id)] = timestamp
     if len(_LAST_ACTION) > 50_000:
         for key, seen_at in list(_LAST_ACTION.items()):
-            if timestamp - seen_at > ACTION_COOLDOWN * 4:
+            if timestamp - seen_at > _ACTION_TTL:
                 _LAST_ACTION.pop(key, None)
 
 
@@ -147,9 +154,13 @@ async def _send_temp(
     return sent
 
 
-async def _cooldown_reply(message: Message, user: User) -> bool:
+async def _cooldown_reply(
+    message: Message, user: User, settings_service: SettingsService
+) -> bool:
     """True — действие заблокировано паузой, игроку уже сказали подождать."""
-    left = _cooldown_left(message.chat.id, user.id)
+    left = _cooldown_left(
+        message.chat.id, user.id, settings_service.roulette_cooldown
+    )
     if left is None:
         _mark_action(message.chat.id, user.id)
         return False
@@ -315,9 +326,13 @@ def render_result(
         winners.sort(key=lambda item: item[2], reverse=True)
         for user_id, name, payout, staked in winners[:20]:
             net = payout - staked
+            # Ставка остаётся в строке выигрыша: по ней видно, сколько было
+            # поставлено и сколько пришло сверху, даже если сообщение об
+            # принятой ставке уже удалилось.
             lines.append(
-                f"• {mention(user_id, name)} — "
-                f"<b>+{fmt_amount(payout)}</b> ({'+' if net >= 0 else ''}{fmt_amount(net)})"
+                f"• {mention(user_id, name)} — ставка "
+                f"{fmt_amount(staked)} → <b>+{fmt_amount(payout)}</b> "
+                f"({'+' if net >= 0 else ''}{fmt_amount(net)})"
             )
         if len(winners) > 20:
             lines.append(f"…и ещё {len(winners) - 20}")
@@ -431,6 +446,13 @@ async def open_round(
         return
 
     private = message.chat.type == "private"
+    # Новый раунд поверх незавершённого запрещён: пока крутится колесо,
+    # ставки старого раунда ещё не рассчитаны.
+    if roulette.spin_in_progress(message.chat.id):
+        await message.reply(
+            "🎡 Предыдущий раунд ещё завершается — дождитесь результата."
+        )
+        return
     panel = roulette_panel_keyboard(_quick_amounts(settings_service.min_bet))
     existing = roulette.get(message.chat.id)
     if existing is not None:
@@ -587,7 +609,7 @@ async def place_bet(
 ) -> None:
     if roulette.get(message.chat.id) is None:
         return
-    if not skip_cooldown and await _cooldown_reply(message, user):
+    if not skip_cooldown and await _cooldown_reply(message, user, settings_service):
         return
     ok, text, markup = await _apply_bet(
         chat_id=message.chat.id,
@@ -622,10 +644,11 @@ async def cancel_bets(
     user: User,
     roulette: RouletteManager,
     economy: EconomyService,
+    settings_service: SettingsService,
     *,
     skip_cooldown: bool = False,
 ) -> None:
-    if not skip_cooldown and await _cooldown_reply(message, user):
+    if not skip_cooldown and await _cooldown_reply(message, user, settings_service):
         return
     round_ = roulette.get(message.chat.id)
     if round_ is None:
@@ -673,7 +696,7 @@ async def double_bets(
     *,
     skip_cooldown: bool = False,
 ) -> None:
-    if not skip_cooldown and await _cooldown_reply(message, user):
+    if not skip_cooldown and await _cooldown_reply(message, user, settings_service):
         return
     private = message.chat.type == "private"
     round_ = roulette.get(message.chat.id)
@@ -750,18 +773,18 @@ async def repeat_bets(
     *,
     skip_cooldown: bool = False,
 ) -> None:
-    if not skip_cooldown and await _cooldown_reply(message, user):
+    if not skip_cooldown and await _cooldown_reply(message, user, settings_service):
         return
     if not settings_service.game_enabled(KEY_ROULETTE):
         await _send_temp(message, "⛔️ Рулетка отключена.", reply=True)
         return
 
-    round_ = roulette.get(message.chat.id)
-    if round_ is not None and round_.spinning:
+    if roulette.spin_in_progress(message.chat.id):
         await _send_temp(
             message, "🎡 Колесо крутится — дождитесь результата.", reply=True
         )
         return
+    round_ = roulette.get(message.chat.id)
 
     previous = roulette.last_bets(message.chat.id, user.id)
     if not previous:
@@ -860,7 +883,7 @@ async def _auto_open_round(
     chat_id = message.chat.id
     if not settings_service.game_enabled(KEY_ROULETTE):
         return
-    if roulette.get(chat_id) is not None:
+    if roulette.get(chat_id) is not None or roulette.spin_in_progress(chat_id):
         return
     roulette.start(chat_id)
     with contextlib.suppress(TelegramAPIError):
@@ -947,7 +970,7 @@ async def spin(
     skip_cooldown: bool = False,
 ) -> None:
     chat_id = message.chat.id
-    if not skip_cooldown and await _cooldown_reply(message, user):
+    if not skip_cooldown and await _cooldown_reply(message, user, settings_service):
         return
     if roulette.get(chat_id) is None:
         await message.reply(
@@ -958,10 +981,15 @@ async def spin(
         )
         return
 
-    lock = roulette.spin_lock(chat_id)
-    if lock.locked():
+    # Второй круг поверх незавершённого запрещён: иначе два расчёта
+    # одного раунда могли бы выдать результат дважды.
+    if roulette.spin_in_progress(chat_id):
+        await _send_temp(
+            message, "🎡 Раунд уже завершается — дождитесь результата.", reply=True
+        )
         return
 
+    lock = roulette.spin_lock(chat_id)
     async with lock:
         round_ = roulette.get(chat_id)
         if round_ is None or round_.spinning:
@@ -1089,9 +1117,22 @@ _BET_KINDS = {"red": BetKind.RED, "black": BetKind.BLACK, "zero": BetKind.ZERO}
 
 
 @router.callback_query(F.data == "rl:help")
-async def cb_rules(callback: CallbackQuery) -> None:
-    if callback.message:
-        await callback.message.answer(HELP_LINES)
+async def cb_rules(
+    callback: CallbackQuery, user: User, settings_service: SettingsService
+) -> None:
+    """Правила тоже под паузой: иначе ими можно было обходить антиспам."""
+    message = callback.message
+    if message is None:
+        await callback.answer()
+        return
+    left = _cooldown_left(
+        message.chat.id, user.id, settings_service.roulette_cooldown
+    )
+    if left is not None:
+        await callback.answer(f"⏳ Подождите {math.ceil(left)} с", show_alert=True)
+        return
+    _mark_action(message.chat.id, user.id)
+    await message.answer(HELP_LINES)
     await callback.answer()
 
 
@@ -1118,12 +1159,8 @@ async def roulette_panel(
     chat_id = message.chat.id
     action, _, rest = (callback.data or "")[3:].partition(":")
 
-    if action == "help":
-        await cb_rules(callback)
-        return
-
-    # Антиспам: между нажатиями кнопок — пауза 5 секунд.
-    left = _cooldown_left(chat_id, user.id)
+    # Антиспам: между нажатиями кнопок — пауза из настроек (по умолчанию 5 с).
+    left = _cooldown_left(chat_id, user.id, settings_service.roulette_cooldown)
     if left is not None:
         await callback.answer(
             f"⏳ Подождите {math.ceil(left)} с", show_alert=True
@@ -1152,7 +1189,9 @@ async def roulette_panel(
         return
     if action == "cancel":
         await callback.answer("↩️ Отменяю")
-        await cancel_bets(message, user, roulette, economy, skip_cooldown=True)
+        await cancel_bets(
+            message, user, roulette, economy, settings_service, skip_cooldown=True
+        )
         fresh = await get_user(db, user.id) or user
         await _show_panel(message, fresh, roulette, settings_service)
         return

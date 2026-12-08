@@ -11,6 +11,7 @@ class AdminFlow(StatesGroup):
     amount = State()
     text = State()
     chat = State()
+    moderator = State()
     confirm = State()
 
 

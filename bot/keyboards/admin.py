@@ -161,8 +161,29 @@ def settings_menu_keyboard(settings_service: SettingsService) -> InlineKeyboardM
         text=f"📉 Мин. ставка: {settings_service.min_bet}",
         callback_data="adm:set:minbet",
     )
+    builder.button(
+        text=f"⏳ Кулдаун рулетки: {settings_service.roulette_cooldown} с",
+        callback_data="adm:set:cooldown",
+    )
+    builder.button(
+        text=f"🧑‍⚖️ Модераторы: {len(settings_service.moderator_ids)}",
+        callback_data="adm:set:mods",
+    )
     builder.button(text="⬅️ Назад", callback_data="adm:menu")
-    builder.adjust(2, 2, 3, 1, 1)
+    builder.adjust(2, 2, 3, 3, 1)
+    return builder.as_markup()
+
+
+def moderators_keyboard(moderator_ids: set[int]) -> InlineKeyboardMarkup:
+    """Список модераторов: убрать любого и добавить нового."""
+    builder = InlineKeyboardBuilder()
+    for user_id in sorted(moderator_ids):
+        builder.button(
+            text=f"➖ {user_id}", callback_data=f"adm:set:mods:del:{user_id}"
+        )
+    builder.button(text="➕ Добавить модератора", callback_data="adm:set:mods:add")
+    builder.button(text="⬅️ Назад", callback_data="adm:set")
+    builder.adjust(*([1] * len(moderator_ids)), 1, 1)
     return builder.as_markup()
 
 

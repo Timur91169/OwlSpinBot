@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 from aiogram.filters import BaseFilter
 from aiogram.types import Message, TelegramObject
 
 from bot.config import get_settings
+
+if TYPE_CHECKING:
+    from bot.services.settings import SettingsService
 
 
 def normalize_command(text: str) -> str:
@@ -34,11 +38,19 @@ class TextIn(BaseFilter):
 
 
 class IsAdmin(BaseFilter):
-    """Пользователь входит в список админов из конфига."""
+    """Админ из ADMIN_IDS или модератор, добавленный через админ-панель."""
 
-    async def __call__(self, event: TelegramObject) -> bool:
+    async def __call__(
+        self,
+        event: TelegramObject,
+        settings_service: "SettingsService | None" = None,
+    ) -> bool:
         user = getattr(event, "from_user", None)
-        return user is not None and user.id in get_settings().admin_ids
+        if user is None:
+            return False
+        if user.id in get_settings().admin_ids:
+            return True
+        return settings_service is not None and settings_service.is_moderator(user.id)
 
 
 class IsPrivateChat(BaseFilter):

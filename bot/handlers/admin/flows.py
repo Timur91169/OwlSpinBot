@@ -41,6 +41,7 @@ from bot.services.notify import notify_user
 from bot.services.settings import (
     KEY_DAILY_BONUS,
     KEY_MIN_BET,
+    KEY_ROULETTE_COOLDOWN,
     KEY_TIP,
     KEY_WELCOME_BONUS,
     SettingsService,
@@ -51,7 +52,16 @@ from bot.utils.validators import parse_positive_int
 
 router = admin_router("admin:flows")
 
-AMOUNT_ACTIONS = {"credit", "debit", "set", "bonus", "welcome", "min_bet", "tip"}
+AMOUNT_ACTIONS = {
+    "credit",
+    "debit",
+    "set",
+    "bonus",
+    "welcome",
+    "min_bet",
+    "tip",
+    "cooldown",
+}
 NO_CONFIRM_ACTIONS = {"info", "history"}
 
 ACTION_TITLES = {
@@ -65,6 +75,7 @@ ACTION_TITLES = {
     "welcome": "изменить бонус новичка",
     "min_bet": "изменить минимальную ставку",
     "tip": "изменить чаевые за ответ «+»",
+    "cooldown": "изменить паузу кнопок рулетки (секунды)",
     "broadcast": "отправить рассылку",
     "info": "информация об игроке",
     "history": "история игрока",
@@ -104,6 +115,7 @@ async def begin_amount_flow(
         "welcome": "Новый бонус новичка (один раз при первом запуске):",
         "min_bet": "Новая минимальная ставка:",
         "tip": "Сколько монет отправлять, когда отвечают «+» на сообщение игрока?",
+        "cooldown": "Пауза между кнопками рулетки в секундах (0 — без паузы):",
     }
     if callback.message:
         await callback.message.answer(
@@ -402,13 +414,16 @@ async def render_confirmation(data: dict) -> str:
         if content.buttons:
             lines.append(f"Кнопок: <b>{len(content.buttons)}</b>")
     else:
-        if action not in {"bonus", "welcome", "min_bet"}:
+        if action not in {"bonus", "welcome", "min_bet", "cooldown"}:
             lines.append(
                 f"👤 Игрок: <b>{escape(target_name)}</b>"
                 + (f" (<code>{target_id}</code>)" if target_id else "")
             )
         if amount is not None:
-            lines.append(f"💵 Сумма: <b>{fmt_amount(amount)}</b> 🪙")
+            if action == "cooldown":
+                lines.append(f"⏳ Пауза: <b>{amount}</b> с")
+            else:
+                lines.append(f"💵 Сумма: <b>{fmt_amount(amount)}</b> 🪙")
     if action == "ban":
         lines.append("🚫 Игрок потеряет доступ к боту.")
     if action == "zero":
@@ -464,6 +479,14 @@ async def execute_action(
         await settings_service.set(KEY_MIN_BET, amount)
         await log_admin(db, admin_id, "Изменил минимальную ставку", f"{amount}")
         return f"✅ Минимальная ставка: <b>{fmt_amount(amount)}</b> 🪙"
+
+    if action == "cooldown" and amount is not None:
+        seconds = max(0, min(amount, 3600))
+        await settings_service.set(KEY_ROULETTE_COOLDOWN, seconds)
+        await log_admin(db, admin_id, "Изменил кулдаун рулетки", f"{seconds} с")
+        return f"✅ Пауза кнопок рулетки: <b>{seconds}</b> с" + (
+            " (выключена)" if seconds == 0 else ""
+        )
 
     if target_id is None:
         return "❌ Не указан игрок."

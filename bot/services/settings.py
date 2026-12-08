@@ -14,6 +14,9 @@ KEY_OFFICIAL_CHAT = "official_chat"
 KEY_ROULETTE = "roulette_enabled"
 KEY_DUEL = "duel_enabled"
 KEY_TICTACTOE = "tictactoe_enabled"
+KEY_ROULETTE_COOLDOWN = "roulette_cooldown"
+# ID модераторов через запятую: им доступна админ-панель, но они не в ADMIN_IDS.
+KEY_MODERATORS = "moderator_ids"
 
 ALLOWED_GAMES = (KEY_ROULETTE, KEY_DUEL, KEY_TICTACTOE)
 
@@ -36,6 +39,8 @@ class SettingsService:
             KEY_ROULETTE: "1",
             KEY_DUEL: "1",
             KEY_TICTACTOE: "1",
+            KEY_ROULETTE_COOLDOWN: "5",
+            KEY_MODERATORS: "",
         }
 
     async def load(self) -> None:
@@ -81,3 +86,43 @@ class SettingsService:
 
     def game_enabled(self, key: str) -> bool:
         return self.get_bool(key)
+
+    @property
+    def roulette_cooldown(self) -> int:
+        """Пауза между действиями в рулетке в секундах (0 — без паузы)."""
+        try:
+            return max(0, int(self._cache.get(KEY_ROULETTE_COOLDOWN, "5")))
+        except ValueError:
+            return 5
+
+    @property
+    def moderator_ids(self) -> set[int]:
+        """Модераторы, добавленные из админки."""
+        raw = self.get_str(KEY_MODERATORS)
+        result: set[int] = set()
+        for part in raw.replace(";", ",").split(","):
+            part = part.strip()
+            if part.lstrip("-").isdigit():
+                result.add(int(part))
+        return result
+
+    def is_moderator(self, user_id: int) -> bool:
+        return user_id in self.moderator_ids
+
+    async def add_moderator(self, user_id: int) -> bool:
+        """True — добавлен, False — уже был модератором."""
+        ids = self.moderator_ids
+        if user_id in ids:
+            return False
+        ids.add(user_id)
+        await self.set(KEY_MODERATORS, ",".join(str(item) for item in sorted(ids)))
+        return True
+
+    async def remove_moderator(self, user_id: int) -> bool:
+        """True — убран, False — его не было в списке."""
+        ids = self.moderator_ids
+        if user_id not in ids:
+            return False
+        ids.discard(user_id)
+        await self.set(KEY_MODERATORS, ",".join(str(item) for item in sorted(ids)))
+        return True

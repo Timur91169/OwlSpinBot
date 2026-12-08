@@ -346,6 +346,18 @@ class RouletteManager:
     def spin_lock(self, chat_id: int) -> asyncio.Lock:
         return self._locks.setdefault(chat_id, asyncio.Lock())
 
+    def spin_in_progress(self, chat_id: int) -> bool:
+        """True — в чате уже идёт вращение (или раунд ещё завершается).
+
+        Нужен, чтобы нельзя было открыть новый раунд поверх незавершённого:
+        иначе ставки старого раунда теряли бы связь с результатом.
+        """
+        round_ = self._rounds.get(chat_id)
+        if round_ is not None and round_.spinning:
+            return True
+        lock = self._locks.get(chat_id)
+        return lock is not None and lock.locked()
+
     def cleanup(
         self, max_idle_seconds: float, *, include_spinning: bool = False
     ) -> list[RouletteRound]:
