@@ -23,10 +23,10 @@ def roulette_panel_keyboard(amounts: list[int]) -> InlineKeyboardMarkup:
             text=f"{fmt_amount(amount)} 🟢", callback_data=f"rl:b:zero:{amount}"
         )
     builder.button(text="✖️ Удвоить", callback_data="rl:x2")
-    builder.button(text="↩️ Отмена", callback_data="rl:cancel")
-    builder.button(text="🎡 КРУТИТЬ", callback_data="rl:spin")
-    builder.button(text="🎟 Ставки", callback_data="rl:bets")
     builder.button(text="🔁 Повторить", callback_data="rl:repeat")
+    builder.button(text="🎡 КРУТИТЬ", callback_data="rl:spin")
+    builder.button(text="↩️ Отмена", callback_data="rl:cancel")
+    builder.button(text="🎟 Ставки", callback_data="rl:bets")
     builder.button(text="❓ Правила", callback_data="rl:help")
     builder.adjust(3, 3, 2, 1, 3)
     return builder.as_markup()
