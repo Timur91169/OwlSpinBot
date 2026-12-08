@@ -5,6 +5,7 @@ from __future__ import annotations
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from bot.services.audience import SEGMENTS
 from bot.services.settings import (
     KEY_DUEL,
     KEY_ROULETTE,
@@ -54,11 +55,67 @@ def currency_menu_keyboard() -> InlineKeyboardMarkup:
 def users_menu_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="🔍 Инфо об игроке", callback_data="adm:usr:info")
+    builder.button(text="📋 Список игроков", callback_data="adm:usr:list")
     builder.button(text="🚫 Забанить", callback_data="adm:usr:ban")
     builder.button(text="✅ Разбанить", callback_data="adm:usr:unban")
     builder.button(text="🆕 Последние", callback_data="adm:usr:recent")
     builder.button(text="⬅️ Назад", callback_data="adm:menu")
-    builder.adjust(2, 2, 1)
+    builder.adjust(2, 2, 2)
+    return builder.as_markup()
+
+
+def users_page_keyboard(page: int, pages: int) -> InlineKeyboardMarkup:
+    """Стрелки страниц, поиск и возврат в меню."""
+    navigation = []
+    if page > 0:
+        navigation.append(
+            InlineKeyboardButton(text="⬅️", callback_data=f"adm:usr:page:{page - 1}")
+        )
+    navigation.append(
+        InlineKeyboardButton(
+            text=f"{page + 1} / {max(pages, 1)}", callback_data=f"adm:usr:page:{page}"
+        )
+    )
+    if page + 1 < pages:
+        navigation.append(
+            InlineKeyboardButton(text="➡️", callback_data=f"adm:usr:page:{page + 1}")
+        )
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            navigation,
+            [InlineKeyboardButton(text="🔍 Поиск", callback_data="adm:usr:search")],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ В меню", callback_data="adm:menu"
+                )
+            ],
+        ]
+    )
+
+
+def stats_period_keyboard(days: int = 7) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for value, title in ((1, "24 часа"), (7, "7 дней"), (30, "30 дней")):
+        builder.button(
+            text=(f"• {title} •" if value == days else title),
+            callback_data=f"adm:stats:{value}",
+        )
+    builder.button(text="⬅️ В меню", callback_data="adm:menu")
+    builder.adjust(3, 1)
+    return builder.as_markup()
+
+
+def broadcast_audience_keyboard(
+    counts: dict[str, int] | None = None,
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for key, (title, _hint) in SEGMENTS.items():
+        amount = (counts or {}).get(key)
+        label = title if amount is None else f"{title} · {amount}"
+        builder.button(text=label, callback_data=f"adm:bc:{key}")
+    builder.button(text="⬅️ Назад", callback_data="adm:menu")
+    builder.adjust(1)
     return builder.as_markup()
 
 
