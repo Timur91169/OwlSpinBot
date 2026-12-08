@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 
 from aiogram import Bot, F
-from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
@@ -27,6 +31,11 @@ from bot.handlers.admin.states import AdminFlow
 from bot.keyboards.admin import back_to_menu_keyboard, confirm_keyboard, flow_cancel_keyboard
 from bot.services.economy import EconomyService, InsufficientFunds
 from bot.services.audience import recipient_ids, segment_title
+from bot.services.broadcast import (
+    BroadcastContent,
+    parse_buttons,
+    send_content,
+)
 from bot.services.notify import notify_user
 from bot.services.settings import (
     KEY_DAILY_BONUS,
@@ -109,7 +118,10 @@ async def begin_broadcast(
     if callback.message:
         await callback.message.answer(
             f"📢 Аудитория: <b>{segment_title(segment)}</b>\n\n"
-            "Отправьте текст рассылки (HTML поддерживается):",
+            "Отправьте сообщение: текст (HTML), фото, видео или GIF.\n\n"
+            "Кнопки — после строки <code>---</code>, по одной на строку:\n"
+            "<code>Наш чат | https://t.me/your_chat</code>\n"
+            "До 8 кнопок.",
             reply_markup=flow_cancel_keyboard(),
         )
     await callback.answer()
@@ -193,25 +205,109 @@ async def flow_amount(
     )
 
 
-@router.message(AdminFlow.text, F.text)
-async def flow_broadcast_text(message: Message, state: FSMContext, db: Database) -> None:
-    text = (message.text or "").strip()
-    if text.lower() in {"отмена", "cancel", "/cancel"}:
-        await state.clear()
-        await message.answer("❌ Рассылка отменена.")
+@router.message(AdminFlow.text)
+async def flow_broadcast_content(
+    message: Message, state: FSMContext, db: Database, bot: Bot
+) -> None:
+    """Принимает текст, фото, видео или GIF и показывает предпросмотр."""
+    if message.text:
+        raw = message.text.strip()
+        if raw.lower() in {"отмена", "cancel", "/cancel"}:
+            await state.clear()
+            await message.answer("❌ Рассылка отменена.")
+            return
+        if raw.startswith("/"):
+            await message.answer(
+                "Сейчас режим рассылки: отправьте текст, фото, видео или GIF "
+                "либо нажмите «Отмена»."
+            )
+            return
+        content = BroadcastContent(text=raw)
+    elif message.photo:
+        content = BroadcastContent(
+            text=(message.caption or "").strip(),
+            media_type="photo",
+            file_id=message.photo[-1].file_id,
+        )
+    elif message.video:
+        content = BroadcastContent(
+            text=(message.caption or "").strip(),
+            media_type="video",
+            file_id=message.video.file_id,
+        )
+    elif message.animation:
+        content = BroadcastContent(
+            text=(message.caption or "").strip(),
+            media_type="animation",
+            file_id=message.animation.file_id,
+        )
+    else:
+        await message.answer(
+            "Поддерживаются текст, фото, видео и GIF. Стикеры и файлы — нет."
+        )
+        return
+
+    if not content.text and not content.has_media:
+        await message.answer("Пустое сообщение — пришлите текст или медиа.")
+        return
+
+    if content.text:
+        content.text, content.buttons, error = parse_buttons(content.text)
+        if error:
+            await message.answer(f"❌ {error}")
+            return
+
+    if len(content.text) > content.limit:
+        kind = "Подпись" if content.has_media else "Текст"
+        await message.answer(
+            f"❌ {kind} длиннее {content.limit} символов: "
+            f"сейчас {len(content.text)}."
+        )
         return
 
     data = await state.get_data()
     segment = str(data.get("segment", "all"))
+    await send_broadcast_preview(message, bot, state, db, content, segment)
+
+
+async def send_broadcast_preview(
+    message: Message,
+    bot: Bot,
+    state: FSMContext,
+    db: Database,
+    content: BroadcastContent,
+    segment: str,
+) -> None:
+    """Отправляет админу предпросмотр и переводит на подтверждение."""
+    try:
+        await send_content(bot, message.chat.id, content)
+    except TelegramAPIError as error:
+        await message.answer(
+            "❌ Не удалось отправить предпросмотр: "
+            f"{escape(str(error))}\nПроверьте вложение и попробуйте ещё раз."
+        )
+        return
+
     recipients = len(await recipient_ids(db, segment))
-    await state.update_data(text=text, recipients=recipients)
     await state.set_state(AdminFlow.confirm)
-    await message.answer(
-        f"📢 <b>Черновик рассылки</b>\n\n{text}\n\n"
-        f"👥 Аудитория: <b>{segment_title(segment)}</b>\n"
-        f"Получателей: <b>{recipients}</b>\n\nОтправить?",
-        reply_markup=confirm_keyboard(),
+    await state.update_data(
+        action="broadcast",
+        content=content.to_dict(),
+        recipients=recipients,
+        segment=segment,
     )
+
+    lines = [
+        "📢 <b>Черновик рассылки</b>",
+        "",
+        f"👥 Аудитория: <b>{segment_title(segment)}</b>",
+        f"Получателей: <b>{recipients}</b>",
+        f"Формат: <b>{content.media_title}</b>",
+    ]
+    if content.buttons:
+        lines.append(f"Кнопок: <b>{len(content.buttons)}</b>")
+    lines.extend(["", "Предпросмотр выше. Отправить?"])
+    await message.answer("\n".join(lines), reply_markup=confirm_keyboard())
 
 
 # --------------------------------------------------------------------------- #
@@ -275,10 +371,14 @@ async def render_confirmation(data: dict) -> str:
 
     lines = [f"⚠️ <b>Подтвердите действие:</b> {ACTION_TITLES.get(action, action)}", ""]
     if action == "broadcast":
+        content = BroadcastContent.from_dict(data.get("content") or {})
         lines.append(
             f"👥 Аудитория: <b>{segment_title(str(data.get('segment', 'all')))}</b>"
         )
         lines.append(f"Получателей: <b>{data.get('recipients', 0)}</b>")
+        lines.append(f"Формат: <b>{content.media_title}</b>")
+        if content.buttons:
+            lines.append(f"Кнопок: <b>{len(content.buttons)}</b>")
     else:
         if action not in {"bonus", "welcome", "min_bet"}:
             lines.append(
@@ -313,8 +413,11 @@ async def execute_action(
     amount: int | None = data.get("amount")
 
     if action == "broadcast":
+        content = BroadcastContent.from_dict(
+            data.get("content") or {"text": data.get("text", "")}
+        )
         return await _broadcast(
-            bot, db, data.get("text", ""), admin_id, str(data.get("segment", "all"))
+            bot, db, content, admin_id, str(data.get("segment", "all"))
         )
 
     if action == "bonus" and amount is not None:
@@ -424,35 +527,52 @@ async def execute_action(
 
 
 async def _broadcast(
-    bot: Bot, db: Database, text: str, admin_id: int, segment: str = "all"
+    bot: Bot,
+    db: Database,
+    content: BroadcastContent,
+    admin_id: int,
+    segment: str = "all",
 ) -> str:
-    if not text.strip():
-        return "❌ Пустой текст рассылки."
+    if not content.text and not content.has_media:
+        return "❌ Пустое сообщение рассылки."
+
     recipients = await recipient_ids(db, segment)
     sent = 0
     blocked = 0
     failed = 0
     for user_id in recipients:
         try:
-            await bot.send_message(user_id, text, disable_web_page_preview=True)
+            await send_content(bot, user_id, content)
             sent += 1
         except TelegramForbiddenError:
             blocked += 1
+        except TelegramRetryAfter as error:
+            # Флуд-контроль Telegram: одна повторная попытка после паузы.
+            await asyncio.sleep(min(error.retry_after, 30))
+            try:
+                await send_content(bot, user_id, content)
+                sent += 1
+            except TelegramForbiddenError:
+                blocked += 1
+            except TelegramAPIError:
+                failed += 1
         except TelegramAPIError:
             failed += 1
         except Exception:  # noqa: BLE001 — одна ошибка не должна рвать рассылку
             failed += 1
         await asyncio.sleep(0.05)
+
     await log_admin(
         db,
         admin_id,
         "Рассылка",
-        f"{segment_title(segment)}: отправлено={sent}, "
+        f"{segment_title(segment)} ({content.media_title}): отправлено={sent}, "
         f"заблокировали={blocked}, ошибок={failed}",
     )
     return (
         f"📢 Рассылка завершена.\n"
         f"👥 Аудитория: <b>{segment_title(segment)}</b>\n"
+        f"📎 Формат: <b>{content.media_title}</b>\n"
         f"✅ Доставлено: <b>{sent}</b>\n"
         f"🚫 Заблокировали бота: <b>{blocked}</b>\n"
         f"⚠️ Ошибок: <b>{failed}</b>"
