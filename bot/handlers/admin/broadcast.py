@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
-from aiogram import F
+from aiogram import Bot, F
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from bot.database.database import Database
 from bot.handlers.admin.common import admin_router
-from bot.handlers.admin.flows import begin_broadcast
-from bot.handlers.admin.states import AdminFlow
-from bot.keyboards.admin import broadcast_audience_keyboard, confirm_keyboard
-from bot.services.audience import SEGMENTS, recipient_ids, segment_title
+from bot.handlers.admin.flows import begin_broadcast, send_broadcast_preview
+from bot.keyboards.admin import broadcast_audience_keyboard
+from bot.services.audience import SEGMENTS, recipient_ids
+from bot.services.broadcast import MAX_TEXT, BroadcastContent, parse_buttons
 
 router = admin_router("admin:broadcast")
+
+AUDIENCE_PROMPT = (
+    "📢 <b>Рассылка</b>\n\n"
+    "Выберите аудиторию — в скобках получателей без учёта забаненных:\n"
+    "Дальше можно отправить текст, фото, видео или GIF, с кнопками или без."
+)
 
 
 async def _audience_counts(db: Database) -> dict[str, int]:
@@ -31,8 +37,7 @@ async def cb_broadcast(
     await state.clear()
     if callback.message:
         await callback.message.edit_text(
-            "📢 <b>Рассылка</b>\n\n"
-            "Выберите аудиторию — в скобках получателей без учёта забаненных:",
+            AUDIENCE_PROMPT,
             reply_markup=broadcast_audience_keyboard(await _audience_counts(db)),
         )
     await callback.answer()
@@ -51,27 +56,35 @@ async def cb_audience(
 
 @router.message(Command("broadcast"))
 async def cmd_broadcast(
-    message: Message, command: CommandObject, state: FSMContext, db: Database
+    message: Message,
+    command: CommandObject,
+    state: FSMContext,
+    db: Database,
+    bot: Bot,
 ) -> None:
     text = (command.args or "").strip()
     if not text:
         await state.clear()
         await message.answer(
-            "📢 <b>Рассылка</b>\n\n"
-            "Выберите аудиторию — в скобках получателей без учёта забаненных:",
+            AUDIENCE_PROMPT,
             reply_markup=broadcast_audience_keyboard(await _audience_counts(db)),
         )
         return
 
-    recipients = len(await recipient_ids(db, "all"))
+    content_text, buttons, error = parse_buttons(text)
+    if error:
+        await message.answer(f"❌ {error}")
+        return
+
+    content = BroadcastContent(text=content_text, buttons=buttons)
+    if not content.text:
+        await message.answer("❌ Пустой текст рассылки.")
+        return
+    if len(content.text) > MAX_TEXT:
+        await message.answer(
+            f"❌ Текст длиннее {MAX_TEXT} символов: сейчас {len(content.text)}."
+        )
+        return
+
     await state.clear()
-    await state.set_state(AdminFlow.confirm)
-    await state.update_data(
-        action="broadcast", text=text, recipients=recipients, segment="all"
-    )
-    await message.answer(
-        f"📢 <b>Черновик рассылки</b>\n\n{text}\n\n"
-        f"👥 Аудитория: <b>{segment_title('all')}</b>\n"
-        f"Получателей: <b>{recipients}</b>\n\nОтправить?",
-        reply_markup=confirm_keyboard(),
-    )
+    await send_broadcast_preview(message, bot, state, db, content, "all")
