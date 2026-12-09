@@ -2,12 +2,12 @@ name: OwlSpinBot 24/7
 
 on:
   # Резервный режим, пока бот не перенесён на постоянный сервер (Docker на VPS).
-  # Один прогон живёт ~5 ч 40 мин (лимит job — 6 ч), поэтому расписание стоит
-  # каждые 10 минут: пока прогон идёт, очередной запуск ждёт в pending, а после
-  # завершения стартует почти сразу. Так простой — минуты, а не часы.
+  # Один прогон живёт ~5 ч 40 мин (лимит job — 6 ч). Расписание GitHub срабатывает
+  # нестабильно (на практике — раз в несколько часов), поэтому в конце прогона
+  # следующий запускается сам, через API. Расписание оставлено как страховка.
   # После запуска на сервере выставите переменную репозитория VPS_ACTIVE=1
-  # (Settings → Secrets and variables → Actions → Variables), и расписание ниже
-  # перестанет стартовать второй процесс с тем же токеном.
+  # (Settings → Secrets and variables → Actions → Variables), и запуски ниже
+  # перестанут стартовать второй процесс с тем же токеном.
   schedule:
     - cron: "*/10 * * * *"
   workflow_dispatch:
@@ -21,6 +21,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   run-bot:
@@ -79,3 +80,25 @@ jobs:
         with:
           path: data
           key: botdata-${{ github.run_id }}
+
+      - name: Start next run
+        # Бот не должен простаивать между прогонами: запускаем следующий сразу.
+        # Короткий прогон не продолжаем — иначе ошибка в конфиге даст бесконечную
+        # цепочку падений.
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STARTED_AT: ${{ github.run_started_at }}
+        run: |
+          now=$(date +%s)
+          started=$(date -d "$STARTED_AT" +%s)
+          if [ $((now - started)) -lt 600 ]; then
+            echo "Прогон короче 10 минут — следующий не запускаю."
+            exit 0
+          fi
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/bot.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "Следующий прогон запущен."
