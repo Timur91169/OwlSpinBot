@@ -350,8 +350,7 @@ def render_result(
     lines.extend(
         [
             "",
-            "Напишите <b>рулетка</b> — откроется новый раунд.",
-            "Сам новый раунд не стартует: его открывает игрок.",
+            "Новый раунд уже открыт — делайте ставки и пишите <b>го</b>.",
         ]
     )
     return "\n".join(lines)
@@ -887,6 +886,39 @@ async def _load_last_bets(
     return roulette.last_bets(chat_id, user_id)
 
 
+async def _auto_open_round(
+    message: Message,
+    roulette: RouletteManager,
+    settings_service: SettingsService,
+) -> None:
+    """Открывает новый раунд после сыгранного — один раз за игру.
+
+    В группах это сообщение без кнопок, в личке — с пультом, чтобы игрок
+    сразу мог ставить.
+    """
+    chat_id = message.chat.id
+    if not settings_service.game_enabled(KEY_ROULETTE):
+        return
+    if roulette.get(chat_id) is not None or roulette.spin_in_progress(chat_id):
+        return
+    private = message.chat.type == "private"
+    roulette.start(chat_id)
+    markup = (
+        roulette_panel_keyboard(_quick_amounts(settings_service.min_bet))
+        if private
+        else None
+    )
+    with contextlib.suppress(TelegramAPIError):
+        await message.answer(
+            "🎡 <b>Новый раунд открыт!</b>\n\n"
+            "Прошлая игра закончилась — начинается новая рулетка.\n"
+            f"Минимальная ставка: {fmt_amount(settings_service.min_bet)} 🪙, "
+            "максимума нет.\n"
+            "Делайте ставки и пишите <b>го</b>.",
+            reply_markup=markup,
+        )
+
+
 def _mark_result_sent(chat_id: int, round_: RouletteRound) -> None:
     """Фиксирует, что результат раунда уже показан в чате."""
     round_.result_sent = True
@@ -1098,6 +1130,7 @@ async def spin(
             chat_id=chat_id,
             round_=round_,
         )
+        await _auto_open_round(message, roulette, settings_service)
 
 
 # --------------------------------------------------------------------------- #
