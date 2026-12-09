@@ -61,8 +61,6 @@ REPEAT_WORDS = {"повторить", "повтор", "/repeat"}
 
 SPIN_DELAY = 1.7
 
-# Авто-открытие нового раунда после сыгранного: только в группах, не в личке.
-AUTO_OPEN_CHAT_TYPES = {"group", "supergroup"}
 RESULT_DEDUP_TTL = 600.0
 
 # Кадры анимации колеса: за сколько слотов сдвигается лента за кадр.
@@ -349,7 +347,13 @@ def render_result(
     )
     if losers:
         lines.append(f"😔 Без выигрыша: {losers}")
-    lines.extend(["", "Напишите <b>рулетка</b>, чтобы сыграть снова."])
+    lines.extend(
+        [
+            "",
+            "Напишите <b>рулетка</b> — откроется новый раунд.",
+            "Сам новый раунд не стартует: его открывает игрок.",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -363,6 +367,28 @@ def _quick_amounts(min_bet: int) -> list[int]:
     """Две ставки-кнопки: минимальная и в десять раз больше."""
     base = max(1, min_bet)
     return [base, base * 10]
+
+
+def _already_open_text(round_: RouletteRound, user: User) -> str:
+    """Карточка уже открытого раунда: новый раунд не создаётся."""
+    own = sum(bet.amount for bet in round_.user_bets(user.id))
+    lines = [
+        "🎡 <b>Рулетка уже запущена!</b>",
+        "",
+        "Второй раунд не создаётся — игра идёт в текущем раунде.",
+        "Новая рулетка начнётся после этого раунда.",
+        "",
+        "А пока делайте ставки: <code>100 к</code> · <code>100 ч</code> · "
+        "<code>100 з</code> · <code>100 7</code>.",
+        "",
+        f"🎟 Ставок: {round_.bets_count} · "
+        f"💰 Банк: {fmt_amount(round_.total_pot)} 🪙",
+        f"Ваши ставки: <b>{fmt_amount(own)}</b> 🪙 · "
+        f"баланс: <b>{coins(user.balance)}</b>",
+        "",
+        "Крутить колесо — <b>го</b>.",
+    ]
+    return "\n".join(lines)
 
 
 def _short_card(*, balance: int, min_bet: int, private: bool) -> str:
@@ -459,19 +485,11 @@ async def open_round(
         if existing.spinning:
             await message.reply("🎡 Колесо уже крутится — дождитесь результата.")
             return
-        if private:
-            await message.reply(
-                _panel_text(existing, user),
-                reply_markup=panel,
-            )
-            return
+        # Один и тот же ответ в чате и в личке: игрок сразу видит, что второй
+        # раунд не открылся, а ставки идут в текущий.
         await message.reply(
-            "✅ <b>Рулетка уже запущена.</b> Новый раунд не создаётся.\n\n"
-            f"🎟 Ставок: {existing.bets_count} · "
-            f"💰 Банк: {fmt_amount(existing.total_pot)} 🪙\n"
-            f"Ваш баланс: <b>{coins(user.balance)}</b>\n\n"
-            "Делайте ставки или запускайте колесо: <b>го</b>",
-            reply_markup=roulette_open_keyboard(private=False),
+            _already_open_text(existing, user),
+            reply_markup=panel if private else roulette_open_keyboard(private=False),
         )
         return
 
@@ -869,33 +887,6 @@ async def _load_last_bets(
     return roulette.last_bets(chat_id, user_id)
 
 
-async def _auto_open_round(
-    message: Message,
-    roulette: RouletteManager,
-    settings_service: SettingsService,
-) -> None:
-    """Открывает новый раунд после сыгранного — только в группах.
-
-    В личке с ботом раунд открывается только по команде «рулетка».
-    """
-    if message.chat.type not in AUTO_OPEN_CHAT_TYPES:
-        return
-    chat_id = message.chat.id
-    if not settings_service.game_enabled(KEY_ROULETTE):
-        return
-    if roulette.get(chat_id) is not None or roulette.spin_in_progress(chat_id):
-        return
-    roulette.start(chat_id)
-    with contextlib.suppress(TelegramAPIError):
-        await message.answer(
-            "🎡 <b>Новый раунд открыт автоматически!</b>\n\n"
-            f"Минимальная ставка: {fmt_amount(settings_service.min_bet)} 🪙, "
-            "максимума нет.\n"
-            "Делайте ставки и пишите <b>го</b>.\n"
-            "Свои прошлые ставки можно повторить словом <b>повторить</b>."
-        )
-
-
 def _mark_result_sent(chat_id: int, round_: RouletteRound) -> None:
     """Фиксирует, что результат раунда уже показан в чате."""
     round_.result_sent = True
@@ -1107,7 +1098,6 @@ async def spin(
             chat_id=chat_id,
             round_=round_,
         )
-        await _auto_open_round(message, roulette, settings_service)
 
 
 # --------------------------------------------------------------------------- #
