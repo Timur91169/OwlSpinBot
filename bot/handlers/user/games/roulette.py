@@ -61,6 +61,8 @@ REPEAT_WORDS = {"повторить", "повтор", "/repeat"}
 
 SPIN_DELAY = 1.7
 
+# Авто-открытие нового раунда после сыгранного: только в группах, не в личке.
+AUTO_OPEN_CHAT_TYPES = {"group", "supergroup"}
 RESULT_DEDUP_TTL = 600.0
 
 # Кадры анимации колеса: за сколько слотов сдвигается лента за кадр.
@@ -347,12 +349,7 @@ def render_result(
     )
     if losers:
         lines.append(f"😔 Без выигрыша: {losers}")
-    lines.extend(
-        [
-            "",
-            "Новый раунд уже открыт — делайте ставки и пишите <b>го</b>.",
-        ]
-    )
+    lines.extend(["", "Напишите <b>рулетка</b>, чтобы сыграть снова."])
     return "\n".join(lines)
 
 
@@ -891,31 +888,25 @@ async def _auto_open_round(
     roulette: RouletteManager,
     settings_service: SettingsService,
 ) -> None:
-    """Открывает новый раунд после сыгранного — один раз за игру.
+    """Открывает новый раунд после сыгранного — только в группах.
 
-    В группах это сообщение без кнопок, в личке — с пультом, чтобы игрок
-    сразу мог ставить.
+    В личке с ботом раунд открывается только по команде «рулетка».
     """
+    if message.chat.type not in AUTO_OPEN_CHAT_TYPES:
+        return
     chat_id = message.chat.id
     if not settings_service.game_enabled(KEY_ROULETTE):
         return
     if roulette.get(chat_id) is not None or roulette.spin_in_progress(chat_id):
         return
-    private = message.chat.type == "private"
     roulette.start(chat_id)
-    markup = (
-        roulette_panel_keyboard(_quick_amounts(settings_service.min_bet))
-        if private
-        else None
-    )
     with contextlib.suppress(TelegramAPIError):
         await message.answer(
-            "🎡 <b>Новый раунд открыт!</b>\n\n"
-            "Прошлая игра закончилась — начинается новая рулетка.\n"
+            "🎡 <b>Новый раунд открыт автоматически!</b>\n\n"
             f"Минимальная ставка: {fmt_amount(settings_service.min_bet)} 🪙, "
             "максимума нет.\n"
-            "Делайте ставки и пишите <b>го</b>.",
-            reply_markup=markup,
+            "Делайте ставки и пишите <b>го</b>.\n"
+            "Свои прошлые ставки можно повторить словом <b>повторить</b>."
         )
 
 
