@@ -27,6 +27,8 @@ jobs:
   run-bot:
     name: Polling
     runs-on: ubuntu-latest
+    # Жёсткий лимит GitHub убивает job вместе с шагами сохранения базы
+    # и запуска следующего прогона. Держим его с запасом над таймаутом бота.
     timeout-minutes: 350
     # Основной хостинг — постоянный сервер с docker compose (restart: always
     # плюс healthcheck по heartbeat). Пока VPS_ACTIVE не выставлена, этот workflow
@@ -72,7 +74,10 @@ jobs:
           DB_PATH: data/bot.db
           LOG_LEVEL: INFO
         # SIGINT по таймауту: бот успевает вернуть ставки и закрыть базу.
-        run: timeout --signal=INT 20400 python -m bot.main || true
+        # --kill-after: если остановка зависла, процесс добивается SIGKILL. Без
+        # этого GitHub убивал весь job, и шаги сохранения базы и запуска
+        # следующего прогона не выполнялись.
+        run: timeout --signal=INT --kill-after=120 19500 python -m bot.main || true
 
       - name: Save database
         if: always()
