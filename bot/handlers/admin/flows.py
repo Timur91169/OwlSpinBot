@@ -46,7 +46,7 @@ from bot.services.settings import (
     KEY_WELCOME_BONUS,
     SettingsService,
 )
-from bot.utils.text import coins, escape, fmt_amount, tx_label
+from bot.utils.text import coins, escape, fmt_amount, mention, tx_label
 from bot.utils.time import format_dt
 from bot.utils.validators import parse_positive_int
 
@@ -275,7 +275,7 @@ async def flow_broadcast_content(
         # send_message("") вернёт ошибку на каждой отправке.
         if not content.text:
             await message.answer(
-                "❌ Текст рассылки пустой — добавьте текст перед строкой с кнопками."
+                "❌ Пустое сообщение — добавьте текст перед строкой с кнопками."
             )
             return
 
@@ -298,9 +298,10 @@ async def send_broadcast_preview(
     state: FSMContext,
     db: Database,
     content: BroadcastContent,
+    currency: BroadcastContent,
     segment: str,
 ) -> None:
-    """Отправляет админу предпросмотр и переводит на подтверждение."""
+    """Отправляет админу предпросмотр и показывает подтверждение."""
     try:
         await send_content(bot, message.chat.id, content)
     except TelegramAPIError as error:
@@ -503,11 +504,18 @@ async def execute_action(
             description=f"Начисление админом {admin_id}",
         )
         await log_admin(db, admin_id, "Начислил монеты", f"{user.id}: +{amount}")
+        admin = await get_user(db, admin_id)
+        admin_name = (
+            (admin.display_name if admin else None)
+            or (admin.first_name if admin else None)
+            or str(admin_id)
+        )
+        admin_mention = mention(admin_id, admin_name)
         await notify_user(
             bot,
             user.id,
             "🎁 <b>Начисление монет</b>\n\n"
-            f"Администратор начислил вам <b>{fmt_amount(amount)}</b> 🪙\n"
+            f"{admin_mention} начислил вам <b>{fmt_amount(amount)}</b> 🪙\n"
             f"💰 Ваш баланс: <b>{coins(balance)}</b>",
         )
         return (
@@ -603,7 +611,7 @@ async def _broadcast(
                 failed += 1
         except TelegramAPIError:
             failed += 1
-        except Exception:  # noqa: BLE001 — одна ошибка не должна рвать рассылку
+        except Exception:  # noqa: BLE001 — защита панели
             failed += 1
         await asyncio.sleep(0.05)
 

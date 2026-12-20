@@ -20,7 +20,7 @@ from bot.handlers.admin.flows import begin_amount_flow, begin_user_flow
 from bot.keyboards.admin import currency_menu_keyboard
 from bot.services.economy import EconomyService, InsufficientFunds
 from bot.services.notify import notify_user
-from bot.utils.text import coins, escape, fmt_amount, tx_label
+from bot.utils.text import coins, escape, fmt_amount, mention, tx_label
 from bot.utils.time import format_dt
 from bot.utils.validators import parse_positive_int
 
@@ -135,11 +135,15 @@ async def cmd_give(
         description=f"Начисление админом {message.from_user.id}",
     )
     await log_admin(db, message.from_user.id, "Начислил монеты", f"{user.id}: +{amount}")
+    admin_mention = mention(
+        message.from_user.id,
+        message.from_user.first_name or str(message.from_user.id),
+    )
     await notify_user(
         bot,
         user.id,
         "🎁 <b>Начисление монет</b>\n\n"
-        f"Администратор начислил вам <b>{fmt_amount(amount)}</b> 🪙\n"
+        f"{admin_mention} начислил вам <b>{fmt_amount(amount)}</b> 🪙\n"
         f"💰 Ваш баланс: <b>{coins(balance)}</b>",
     )
     await message.answer(
@@ -249,7 +253,7 @@ async def cmd_wallet(
 async def cmd_balance_of(
     message: Message, command: CommandObject, db: Database
 ) -> None:
-    user = await _expect_target(message, db, command.args)
+    user = await _expect_target(message, db, args[0] if False else command.args)
     if user is None:
         return
     fresh = await get_user(db, user.id)
