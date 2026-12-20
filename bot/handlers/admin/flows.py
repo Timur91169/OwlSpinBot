@@ -275,7 +275,7 @@ async def flow_broadcast_content(
         # send_message("") вернёт ошибку на каждой отправке.
         if not content.text:
             await message.answer(
-                "❌ Пустое сообщение — добавьте текст перед строкой с кнопками."
+                "❌ Текст рассылки пустой — добавьте текст перед строкой с кнопками."
             )
             return
 
@@ -298,10 +298,9 @@ async def send_broadcast_preview(
     state: FSMContext,
     db: Database,
     content: BroadcastContent,
-    currency: BroadcastContent,
     segment: str,
 ) -> None:
-    """Отправляет админу предпросмотр и показывает подтверждение."""
+    """Отправляет админу предпросмотр и переводит на подтверждение."""
     try:
         await send_content(bot, message.chat.id, content)
     except TelegramAPIError as error:
@@ -611,7 +610,7 @@ async def _broadcast(
                 failed += 1
         except TelegramAPIError:
             failed += 1
-        except Exception:  # noqa: BLE001 — защита панели
+        except Exception:  # noqa: BLE001 — одна ошибка не должна рвать рассылку
             failed += 1
         await asyncio.sleep(0.05)
 
