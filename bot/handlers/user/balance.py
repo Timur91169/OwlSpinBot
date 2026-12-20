@@ -194,7 +194,7 @@ async def _send_coins(
 
     emoji = "🫙" if reason == "Чаевые" else "💸"
     await message.answer(
-        f"{emoji} {escape(reason)}: <b>{fmt_amount(amount)}</b> 🪙 игроку "
+        f"{sender.mention}: {emoji} {escape(reason)}: <b>{fmt_amount(amount)}</b> 🪙 игроку "
         f"{recipient.mention}\n💰 Ваш баланс: <b>{coins(sender_balance)}</b>"
     )
     await notify_user(
