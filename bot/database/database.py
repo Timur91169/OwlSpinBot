@@ -81,6 +81,16 @@ CREATE TABLE IF NOT EXISTS roulette_last_bets (
     updated_at TEXT    NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS roulette_results (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id    INTEGER NOT NULL,
+    result     INTEGER NOT NULL,
+    created_at TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_roulette_results_chat
+    ON roulette_results(chat_id, id DESC);
+
 CREATE TABLE IF NOT EXISTS promocodes (
     code          TEXT    PRIMARY KEY,
     amount        INTEGER NOT NULL,
@@ -147,6 +157,23 @@ class Database:
             await connection.execute(
                 "ALTER TABLE promocodes ADD COLUMN photo_file_id TEXT"
             )
+
+        # Таблица истории выпадений рулетки: создаётся для старых баз,
+        # где её ещё нет (для новых она уже есть в SCHEMA).
+        await connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS roulette_results (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id    INTEGER NOT NULL,
+                result     INTEGER NOT NULL,
+                created_at TEXT    NOT NULL
+            )
+            """
+        )
+        await connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_roulette_results_chat "
+            "ON roulette_results(chat_id, id DESC)"
+        )
 
     async def close(self) -> None:
         if self._connection is not None:
