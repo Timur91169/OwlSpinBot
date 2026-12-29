@@ -56,10 +56,10 @@ class BetSpec:
     def coverage(self) -> int:
         """Сколько чисел стола покрывает ставка.
 
-        У диапазона границы не входят в ставку: «3-5» покрывает только 4.
+        У диапазона границы входят в ставку: «3-5» покрывает 3, 4, 5.
         """
         if self.kind is BetKind.RANGE and self.low is not None and self.high is not None:
-            return max(0, self.high - self.low - 1)
+            return max(0, self.high - self.low + 1)
         return 1
 
     @property
@@ -71,7 +71,7 @@ class BetSpec:
         if self.kind is BetKind.ZERO:
             return "зеро"
         if self.kind is BetKind.RANGE:
-            return f"диапазон {self.low}–{self.high} (без границ)"
+            return f"диапазон {self.low}–{self.high} (включительно)"
         return f"число {self.number}"
 
     @property
@@ -103,7 +103,7 @@ class BetSpec:
             return (
                 self.low is not None
                 and self.high is not None
-                and self.low < result < self.high
+                and self.low <= result <= self.high
             )
         return self.number == result
 
@@ -241,9 +241,6 @@ def _spec_from_target(amount: int, target: str | None, *, all_in: bool) -> BetSp
         if low == high:
             kind = BetKind.ZERO if low == 0 else BetKind.NUMBER
             return BetSpec(amount=amount, kind=kind, number=low, all_in=all_in)
-        if high - low < 2:
-            # Диапазон «3-4»: границы не входят, чисел внутри нет.
-            return None
         return BetSpec(
             amount=amount, kind=BetKind.RANGE, all_in=all_in, low=low, high=high
         )
