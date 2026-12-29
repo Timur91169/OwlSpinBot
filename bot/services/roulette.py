@@ -1,7 +1,7 @@
 """Рулетка: разбор ставок, состояние раундов и логика вращения.
 
 Механика: 13 слотов (0–12). 0 — зеро (зелёное), чётные — красные,
-нечётные — чёрные. Выплаты: красное/чёрное ×2, число 1–12 ×12, зеро ×13.
+нечётные — чёрные. Выплаты: красное/чёрное ×2, число 1–12 ×12, зеро ×12.
 """
 
 from __future__ import annotations
@@ -79,17 +79,17 @@ class BetSpec:
         if self.kind in (BetKind.RED, BetKind.BLACK):
             return 2
         if self.kind is BetKind.ZERO:
-            return 13
+            return 12
         if self.kind is BetKind.RANGE:
-            return max(1, SLOT_COUNT // self.coverage)
-        return 13 if self.number == 0 else 12
+            return max(1, (SLOT_COUNT - 1) // self.coverage)
+        return 12
 
     def payout(self, amount: int) -> int:
         """Сумма к выплате при выигрыше (ставка уже списана)."""
         if self.kind is BetKind.RANGE:
             if self.coverage <= 0:
                 return 0
-            return amount * SLOT_COUNT // self.coverage
+            return amount * (SLOT_COUNT - 1) // self.coverage
         return amount * self.multiplier
 
     def wins(self, result: int) -> bool:
