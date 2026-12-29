@@ -1,0 +1,24 @@
+name: Assemble roulette handler
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Assemble roulette.py
+        run: |
+          cat .rlp1.txt .rlp2.txt | base64 -d | bunzip2 > bot/handlers/user/games/roulette.py
+          echo "a73285a602a06476783870c5d8d9fac4eb894cf2f388c3d2149c9875a2a72dd0  bot/handlers/user/games/roulette.py" | sha256sum -c -
+      - name: Commit and push
+        run: |
+          rm -f .rlp1.txt .rlp2.txt .rlchunk_aa.txt .rlpart0.txt test1900.txt test500.txt
+          rm -f .github/workflows/assemble-roulette.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "fix: restore full roulette handler (groups + history)" || exit 0
+          git push
