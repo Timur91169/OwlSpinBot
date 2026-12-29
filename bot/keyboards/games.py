@@ -12,7 +12,6 @@ from bot.utils.text import fmt_amount
 def roulette_panel_keyboard(amounts: list[int]) -> InlineKeyboardMarkup:
     """Пульт рулетки: работает и в группе, и в личке."""
     builder = InlineKeyboardBuilder()
-    # Быстрые ставки на цвет и зеро — по каждому из быстрых размеров.
     for amount in amounts:
         builder.button(
             text=f"{fmt_amount(amount)} на 🔴",
@@ -26,7 +25,6 @@ def roulette_panel_keyboard(amounts: list[int]) -> InlineKeyboardMarkup:
             text=f"{fmt_amount(amount)} на 0💚",
             callback_data=f"rl:b:zero:{amount}",
         )
-    # Диапазоны (края входят).
     for low, high in ((1, 3), (4, 6), (7, 9), (10, 12)):
         stake = amounts[0] if amounts else 1
         builder.button(
