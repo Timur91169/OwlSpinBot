@@ -158,8 +158,7 @@ class Database:
                 "ALTER TABLE promocodes ADD COLUMN photo_file_id TEXT"
             )
 
-        # Таблица истории выпадений рулетки: создаётся для старых баз,
-        # где её ещё нет (для новых она уже есть в SCHEMA).
+        # Таблица истории выпадений рулетки: создаётся для старых баз.
         await connection.execute(
             """
             CREATE TABLE IF NOT EXISTS roulette_results (
